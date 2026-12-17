@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ORBITAL Console — monitor-only cockpit, executor OFF. Stdlib only.
-Auth: /api/status, /api/feed, /api/decision require operator token
+Auth: /api/status, /api/feed, /api/queue, /api/mailbox, /api/decision require operator token
 (X-Orbital-Operator header, env ORBITAL_OPERATOR_TOKEN). /hook requires
 separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
@@ -11,6 +11,8 @@ START = time.time()
 EVENTS = collections.deque(maxlen=50)
 BASE = os.path.dirname(os.path.abspath(__file__))
 FEED = os.path.join(BASE, "feed.json")
+QUEUE = os.path.join(BASE, "queue.json")
+MAILBOX = os.path.join(BASE, "mailbox.json")
 DECISIONS = os.path.join(BASE, "decisions.json")
 LOCK = threading.Lock()
 MAX_CONN = 16
@@ -175,6 +177,151 @@ def feed():
     d["state"] = feed_state(d)
     return d
 
+QSTATUSES = {"queued", "running", "suspect", "done", "failed", "cancelled"}
+QCATEGORIES = {"worker", "watcher", "reserve"}
+def _qi(v, lo=0, hi=10**12):
+    return type(v) is int and lo <= v <= hi
+def _qjob(d):
+    if not isinstance(d, dict): return None
+    if not _s(d.get("id"), 64) or not d["id"]: return None
+    if not _s(d.get("title"), 200): return None
+    if d.get("status") not in QSTATUSES: return None
+    if not _qi(d.get("priority"), 0, 3): return None
+    if d.get("category") not in QCATEGORIES: return None
+    o = {"id": d["id"], "title": d["title"], "status": d["status"],
+         "priority": d["priority"], "category": d["category"]}
+    for k, n in (("dedupe", 160), ("owner_thread", 120), ("dispatcher", 80)):
+        v = d.get(k)
+        if v is not None:
+            if not _s(v, n): return None
+            o[k] = v
+    for k in ("created", "attempts", "lease_until", "heartbeat_age_s"):
+        v = d.get(k)
+        if v is not None:
+            if not _qi(v): return None
+            o[k] = v
+    if d.get("result") is not None:
+        if not _s(d["result"], 500): return None
+        o["result"] = d["result"]
+    return o  # whitelist only: claim_token/brief never projected
+def validate_queue(d, now=None):
+    """Strict queue snapshot from collector hook; cleaned or None."""
+    now = int(now or time.time())
+    if not isinstance(d, dict): return None
+    ca = d.get("collected_at")
+    if not _qi(ca) or ca > now + 300 or ca < now - 7 * 86400: return None
+    jobs = d.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) > 200: return None
+    cj = [_qjob(x) for x in jobs]
+    if any(x is None for x in cj): return None
+    counts = d.get("counts")
+    if not isinstance(counts, dict): return None
+    cc = {}
+    for k in QSTATUSES:
+        v = counts.get(k, 0)
+        if not _qi(v, 0, 100000): return None
+        cc[k] = v
+    cap = d.get("capacity")
+    if not isinstance(cap, dict): return None
+    ccap = {}
+    for k in ("native_used", "external_used", "max_running", "external_cap",
+              "worker_cap", "watcher_cap", "reserve_cap", "slots_used"):
+        v = cap.get(k)
+        if not _qi(v, 0, 1000): return None
+        ccap[k] = v
+    pr = d.get("pressure")
+    if not isinstance(pr, dict) or not _qi(pr.get("level"), 0, 2): return None
+    cpr = {"level": pr["level"]}
+    for k in ("load1", "mem_avail_gib", "tmp_pct"):
+        v = pr.get(k)
+        if v is not None:
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or v!=v or v in (float("inf"),float("-inf")) or not (0<=v<=100000): return None
+            cpr[k] = round(float(v), 2)
+    return {"source": "REAL-QUEUE", "collected_at": ca, "as_of": ca,
+            "counts": cc, "capacity": ccap, "pressure": cpr, "jobs": cj}
+def queue_projection(now=None):
+    now = int(now or time.time())
+    try:
+        raw = json.load(open(QUEUE))
+    except FileNotFoundError:
+        return {"source": "MISSING", "state": "OFFLINE", "as_of": None,
+                "counts": {}, "capacity": {}, "pressure": {}, "jobs": []}
+    except Exception:
+        return {"source": "INVALID", "state": "OFFLINE", "as_of": None,
+                "counts": {}, "capacity": {}, "pressure": {}, "jobs": []}
+    d = validate_queue(raw, now=now)
+    if d is None:
+        return {"source": "INVALID", "state": "OFFLINE", "as_of": None,
+                "counts": {}, "capacity": {}, "pressure": {}, "jobs": []}
+    d["state"] = "FRESH" if now - d["collected_at"] <= FEED_MAX_AGE else "STALE"
+    for j in d.get("jobs", []):
+        if isinstance(j.get("heartbeat_age_s"), (int, float)):
+            j["heartbeat_age_s"] += max(0, now - d["collected_at"])
+    return d
+
+PERSONAS = {"muse", "muse-anak", "mia-mia", "mui", "dot", "gemini"}
+def _compose_configured():
+    """Compose is only advertised when the full send path exists: backend
+    URL + separate send permission token + backend credential. Otherwise
+    the panel is honestly read-only instead of writable-but-always-403."""
+    return bool(_env("ORBITAL_MAILBOX_COMPOSE_URL")
+                and _env("ORBITAL_MAILBOX_SEND_TOKEN")
+                and _env("ORBITAL_MAILBOX_TOKEN"))
+def _mmsg(d):
+    if not isinstance(d, dict): return None
+    if not _s(d.get("id"), 64) or not d["id"]: return None
+    if d.get("sender") not in PERSONAS or d.get("recipient") not in PERSONAS: return None
+    if not _s(d.get("subject"), 200): return None
+    if not _qi(d.get("ts")): return None
+    o = {"id": d["id"], "sender": d["sender"], "recipient": d["recipient"],
+         "subject": d["subject"], "ts": d["ts"]}
+    if d.get("thread_id") is not None:
+        if not _s(d["thread_id"], 64): return None
+        o["thread_id"] = d["thread_id"]
+    if d.get("done") is not None:
+        if type(d["done"]) is not bool: return None
+        o["done"] = d["done"]
+    return o  # whitelist: body/token never projected
+def validate_mailbox(d, now=None):
+    now = int(now or time.time())
+    if not isinstance(d, dict): return None
+    ca = d.get("collected_at")
+    if not _qi(ca) or ca > now + 300 or ca < now - 7 * 86400: return None
+    msgs = d.get("messages")
+    if not isinstance(msgs, list) or len(msgs) > 200: return None
+    cm = [_mmsg(x) for x in msgs]
+    if any(x is None for x in cm): return None
+    inbox = [m for m in cm if m["recipient"] == "muse"]
+    sent = [m for m in cm if m["sender"] == "muse"]
+    audit = {}
+    for m in cm:
+        audit[m["sender"]] = audit.get(m["sender"], 0) + 1
+    return {"source": "REAL-MAILBOX", "collected_at": ca, "as_of": ca,
+            "counts": {"total": len(cm), "inbox": len(inbox), "sent": len(sent),
+                       "unread": sum(1 for m in inbox if not m.get("done"))},
+            "audit_by_sender": audit, "messages": cm,
+            "compose": {"personas": sorted(PERSONAS - {"muse"}),
+                        "backend_configured": _compose_configured()}}
+def mailbox_projection(now=None):
+    now = int(now or time.time())
+    empty = {"counts": {}, "audit_by_sender": {}, "messages": [],
+             "compose": {"personas": sorted(PERSONAS - {"muse"}),
+                         "backend_configured": _compose_configured()}}
+    try:
+        raw = json.load(open(MAILBOX))
+    except FileNotFoundError:
+        return {"source": "MISSING", "state": "OFFLINE", "as_of": None, **empty}
+    except Exception:
+        return {"source": "INVALID", "state": "OFFLINE", "as_of": None, **empty}
+    d = validate_mailbox(raw, now=now)
+    if d is None:
+        return {"source": "INVALID", "state": "OFFLINE", "as_of": None, **empty}
+    d["state"] = "FRESH" if now - d["collected_at"] <= FEED_MAX_AGE else "STALE"
+    for j in d.get("jobs", []):
+        if isinstance(j.get("heartbeat_age_s"), (int, float)):
+            j["heartbeat_age_s"] += max(0, now - d["collected_at"])
+    return d
+
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
 <style>
@@ -229,6 +376,17 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 .skel{height:54px;border-radius:10px;margin-bottom:8px;background:linear-gradient(90deg,var(--elev),var(--hover),var(--elev));background-size:200% 100%;animation:sh 1.4s infinite}
 @keyframes sh{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.skel{animation:none}*{transition:none!important}}
 #menuBtn{display:none}.scrim{display:none}#refreshErr{color:var(--fail);border-color:var(--fail)}
+.board{max-width:1920px;margin:12px auto 0;padding:0 12px}.board .panel{padding:14px}
+.qcounts{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.qgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+.job{background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:11px 12px;min-width:0}
+.job.stalejob{opacity:.62;border-style:dashed}.job .row{display:flex;gap:8px;align-items:center}
+.job b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prio{font:700 11px "JetBrains Mono",monospace;border:1px solid var(--border);border-radius:6px;padding:2px 7px;color:var(--sec);flex:none}
+.prio.p0{color:var(--fail);border-color:var(--fail)}.prio.p1{color:var(--pend);border-color:var(--pend)}
+.job small{color:var(--mut);display:block;font-size:12px;overflow-wrap:anywhere;margin-top:3px}
+.qcols{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:12px;align-items:start}
+@media(max-width:900px){.qcols{grid-template-columns:minmax(0,1fr)}.board{padding:0 8px;margin-top:8px}}
 @media(max-width:1200px){.grid{grid-template-columns:clamp(232px,26vw,292px) minmax(0,1fr)}#right{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}#right h2{grid-column:1/-1}}
 @media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr);padding:8px}#menuBtn{display:block}#opToken{width:130px}
 #left{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);z-index:40;transform:translateX(-105%);transition:transform .2s;border-radius:0;overflow:auto;box-shadow:var(--shadow)}
@@ -244,6 +402,29 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 <button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
 <button id="theme" aria-label="Ganti tema">Light</button></header>
 <div class="scrim" id="scrim"></div>
+<section class="board" aria-label="Agent queue board dan decision list"><div class="qcols">
+<div class="panel"><h2>Agent Queue Board <span class="count" id="queueState">…</span></h2>
+<div class="qcounts" id="queueCounts"><span class="badge">Memuat queue…</span></div>
+<div class="qgrid" id="queueJobs"><div class="skel"></div><div class="skel"></div></div>
+<p><small class="mut" id="queueNote">Read-only. Grey/STALE = heartbeat &gt;10 menit, hanya tampilan — bukan lease kedaluwarsa, bukan izin release.</small></p></div>
+<div class="panel"><h2>Decision List <span class="count">READ-ONLY</span></h2>
+<div id="decisionList"><div class="skel"></div></div>
+<p><small class="mut">Keputusan hanya tercatat lewat kartu approval di bawah (record-only). Daftar ini tidak mengeksekusi apa pun.</small></p></div>
+</div></section>
+<section class="board" aria-label="Mailbox panel"><div class="panel">
+<h2>Mailbox <span class="count" id="mailboxState">…</span></h2>
+<div class="qcounts" id="mailboxCounts"><span class="badge">Memuat mailbox…</span></div>
+<div class="actions" role="tablist" aria-label="Mailbox tabs">
+<button data-mtab="inbox" class="primary">Inbox</button><button data-mtab="sent">Sent</button><button data-mtab="audit">Audit</button></div>
+<div id="mailboxList"><div class="skel"></div></div>
+<h2 style="margin-top:16px">Compose persona</h2>
+<div class="actions"><select id="mbTo" aria-label="Recipient persona"></select>
+<input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2">
+<input type="password" id="mbSendToken" placeholder="Send permission token (terpisah)" aria-label="Send permission token"></div>
+<textarea id="mbBody" rows="3" placeholder="Body — terkirim via backend mailbox yang sama, audit di backend" aria-label="Body" style="width:100%;font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:8px 12px"></textarea>
+<div class="actions"><button class="primary" id="mbSend">Kirim via mailbox backend</button></div>
+<p><small class="mut" id="mbNote">Standalone mailbox-ui tetap ada (mobile/passkey). Panel ini tidak menduplikasi auth/kill-switch/audit.</small></p>
+</div></section>
 <main class="grid">
 <aside class="panel" id="left" aria-label="Projects dan threads"><h2>Projects / Threads <span class="count" id="projCount">–</span></h2>
 <input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project"><div style="height:10px"></div>
@@ -324,12 +505,69 @@ $('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Br
 +(jump>=0?`<div class="actions"><button id="jumpApproval">Buka thread approval ini</button></div>`:'')
 :'<div class="empty"><b>Tidak ada approval menunggu</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div>';
 const jb=$('jumpApproval');if(jb)jb.onclick=()=>{selected=jump;renderProjects();renderThread();renderGates();renderApproval()}}
-async function load(){let s,f;
+const qIcon={running:'● Running',queued:'◷ Queued',suspect:'◴ Suspect',done:'✓ Done',failed:'× Failed',cancelled:'○ Cancelled'};
+function jobStale(j){const hb=j.heartbeat_age_s??j.heartbeatAgeS;return j.status==='running'&&typeof hb==='number'&&hb>600}
+function renderQueue(q){const jobs=Array.isArray(q.jobs)?q.jobs:[],c=q.counts||{};
+$('queueState').textContent=(q.state||'FRESH')+(q.as_of?' · '+new Date(q.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
+const cap=q.capacity||{},pr=q.pressure||{};
+$('queueCounts').innerHTML=[['Running',c.running],['Queued',c.queued],['Suspect',c.suspect],['Done',c.done],
+['Native',(cap.native_used??q.native_used??'-')+'/'+(cap.max_running??q.max_running??6)],
+['External',(cap.external_used??q.external_used??'-')+'/'+(cap.external_cap??q.external_cap??4)],
+['Pressure','L'+(pr.level??q.pressure_level??'-')]]
+.map(([k,v])=>`<span class="badge">${esc(k)} <b>${esc(v??'-')}</b></span>`).join('');
+const order={running:0,suspect:1,queued:2,done:3,failed:4,cancelled:5};
+const sorted=[...jobs].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9)||(a.priority??9)-(b.priority??9));
+$('queueJobs').innerHTML=sorted.length?sorted.map(j=>{const stale=jobStale(j),hb=j.heartbeat_age_s;
+return `<div class="job ${stale?'stalejob':''}"><div class="row"><span class="prio p${esc(j.priority??'')}">P${esc(j.priority??'-')}</span><b title="${esc(j.title||'')}">${esc(j.title||j.id||'job')}</b><span class="st ${stale?'stale':esc(j.status)}">${stale?'◴ STALE':esc(qIcon[j.status]||j.status||'')}</span></div>
+<small>${esc(j.id||'')} · ${esc(j.category||'')} · owner ${esc(j.owner_thread||j.owner||'-')}</small>
+<small>dispatcher ${esc(j.dispatcher||j.owner_dispatcher||'-')}${typeof hb==='number'?' · heartbeat '+Math.round(hb/60)+'m lalu':''}${j.lease_until?' · lease s/d '+new Date(j.lease_until*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'}):''}</small></div>`}).join('')
+:'<div class="empty"><b>Tidak ada job</b>Queue kosong menurut sumber data.</div>'}
+function renderDecisionList(){const f=feedCache,ap=approval,el=$('decisionList');if(!el)return;
+if(!f){el.innerHTML='<div class="empty"><b>Menunggu feed</b>Decision list tampil setelah feed termuat.</div>';return}
+const fresh=f.state==='FRESH';
+el.innerHTML=(ap&&fresh)?`<div class="card hl"><div class="row"><b>${esc(ap.repo||'')} ${ap.pr?'#'+esc(ap.pr):''}</b><span class="st pending">◷ Pending</span></div>
+<span class="gateNote">${esc(ap.action||'')} · ${esc(ap.branch||'')} · SHA ${esc((ap.sha||'').slice(0,12))} · diff ${esc(ap.diff||'')}</span>
+<span class="gateNote"><a href="#approvalCard">Buka kartu approval (record-only) ↓</a></span></div>`
+:`<div class="empty"><b>Tidak ada decision valid menunggu</b>${ap?'Approval ada tapi feed tidak FRESH ('+esc(f.state||'?')+') — tidak ditampilkan sebagai bisa diputuskan.':'Approval nyata tampil terikat repo, PR, branch, full SHA, dan diff.'}</div>`}
+async function loadQueue(){try{const r=await authFetch('/api/queue');
+if(!r.ok)throw new Error('HTTP '+r.status);renderQueue(await r.json())}
+catch(e){$('queueState').textContent='OFFLINE';
+$('queueCounts').innerHTML='<span class="badge">Queue projection <b>OFFLINE</b></span>';
+$('queueJobs').innerHTML='<div class="empty"><b>Queue board offline</b>Endpoint /api/queue belum tersedia ('+esc(e.message)+'). Panel ini tidak mengarang job — tampil saat backend projection ORBITAL owner live.</div>'}}
+
+let mailboxCache=null,mailboxTab='inbox';
+function renderMailbox(){const m=mailboxCache;if(!m)return;
+$('mailboxState').textContent=(m.state||'OFFLINE')+(m.as_of?' · '+new Date(m.as_of*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
+const c=m.counts||{};
+$('mailboxCounts').innerHTML=[['Inbox',c.inbox],['Sent',c.sent],['Unread',c.unread],['Total',c.total]].map(([k,v])=>`<span class="badge">${esc(k)} <b>${esc(v??'-')}</b></span>`).join('');
+const sel=$('mbTo');if(sel&&!sel.options.length)(m.compose?.personas||[]).forEach(p=>{const o=document.createElement('option');o.value=o.textContent=p;sel.appendChild(o)});
+const composeOk=!!(m.compose&&m.compose.backend_configured);
+$('mbSend').disabled=!composeOk;$('mbTo').disabled=!composeOk;$('mbSubject').disabled=!composeOk;$('mbBody').disabled=!composeOk;$('mbSendToken').disabled=!composeOk;
+if(!composeOk)$('mbNote').textContent='Compose belum terkonfigurasi penuh (backend URL + send token + credential) — panel read-only jujur, pakai mailbox-ui standalone. Tidak ada kiriman palsu.';
+const msgs=m.messages||[];
+if(mailboxTab==='audit'){$('mailboxList').innerHTML=Object.entries(m.audit_by_sender||{}).map(([k,v])=>`<div class="kv"><span>${esc(k)}</span><b>${esc(v)} pesan</b></div>`).join('')||'<div class="empty"><b>Audit kosong</b></div>';return}
+const list=msgs.filter(x=>mailboxTab==='inbox'?x.recipient==='muse':x.sender==='muse');
+$('mailboxList').innerHTML=list.length?list.map(x=>`<div class="job"><div class="row"><b title="${esc(x.subject)}">${esc(x.subject)}</b><span class="st ${x.done?'passed':'pending'}">${x.done?'✓ Done':'◷ Open'}</span></div><small>${esc(x.id)} · ${esc(x.sender)} → ${esc(x.recipient)} · ${new Date(x.ts*1000).toLocaleString('id-ID',{timeZone:'Asia/Jakarta'})} WIB</small></div>`).join('')
+:'<div class="empty"><b>Kosong</b>Tidak ada pesan di tab ini menurut snapshot mailbox.</div>'}
+async function loadMailbox(){try{const r=await authFetch('/api/mailbox');if(!r.ok)throw new Error('HTTP '+r.status);mailboxCache=await r.json();renderMailbox()}
+catch(e){mailboxCache=null;$('mbSend').disabled=true;$('mailboxState').textContent='OFFLINE';$('mailboxList').innerHTML='<div class="empty"><b>Mailbox offline</b>Endpoint belum tersedia ('+esc(e.message)+').</div>'}}
+document.querySelectorAll('[data-mtab]').forEach(b=>b.onclick=()=>{mailboxTab=b.dataset.mtab;document.querySelectorAll('[data-mtab]').forEach(x=>x.classList.toggle('primary',x===b));renderMailbox()});
+$('mbSendToken').value=sessionStorage.getItem('orbitalSend')||'';
+$('mbSendToken').onchange=e=>sessionStorage.setItem('orbitalSend',e.target.value);
+$('mbSend').onclick=async()=>{const body={recipient:$('mbTo').value,subject:$('mbSubject').value,body:$('mbBody').value};
+const sendTok=$('mbSendToken').value.trim();
+if(!sendTok){$('mbNote').textContent='× Send permission token terpisah wajib diisi — operator token saja tidak cukup.';return}
+if(!confirm('Kirim mailbox ke '+body.recipient+'?\nSubject: '+body.subject))return;
+try{const r=await authFetch('/api/mailbox/compose',{method:'POST',headers:{'Content-Type':'application/json','X-Orbital-Send':sendTok},body:JSON.stringify(body)});
+const d=await r.json();if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+$('mbNote').textContent='Terkirim via backend mailbox: '+(d.id||'ok');$('mbBody').value='';loadMailbox()}
+catch(e){$('mbNote').textContent='× Gagal kirim: '+e.message}};
+async function load(){let s,f;loadQueue();loadMailbox();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
 [s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}
 catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — masukkan operator token / data lama mungkin stale';return}
-$('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID')+' WIB';
+$('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB';
 const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
 $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
 $('feedNote').textContent=f.source==='MISSING'?'Feed belum pernah masuk (MISSING) — bukan sample. Feed nyata masuk via POST /hook (scheduler fallback 15m). Fleet/resource REAL dari Oracle.'
@@ -337,7 +575,7 @@ $('feedNote').textContent=f.source==='MISSING'?'Feed belum pernah masuk (MISSING
 :'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m':'');
 feedCache=f;if(!feedCache._sel){const i=(f.projects||[]).findIndex(x=>x.pr);selected=i>=0?i:0;feedCache._sel=1}if(selected>=(f.projects||[]).length)selected=0;
 renderProjects();renderThread();renderGates();
-approval=f.approval;renderApproval();
+approval=f.approval;renderApproval();renderDecisionList();
 const mem=s.mem_available_mb||0;
 $('fleet').innerHTML=meter('RAM available',mem,s.mem_total_mb||0,'MB',s.mem_total_mb?'skala: total host '+s.mem_total_mb+' MB':'skala tidak tersedia dari host')+meter('Load 1m',(s.load||[])[0]??'-',s.cpu_count||0,'',s.cpu_count?'skala: '+s.cpu_count+' CPU host':'skala CPU tidak tersedia')
 +[['Load 1/5/15',(s.load||[]).join(' / ')],['Swap free',(s.swap_free_mb??'-')+' MB'],['Disk free',s.disk_free],
@@ -388,10 +626,10 @@ class H(BaseHTTPRequestHandler):
             self.sendb(200, json.dumps({"ok": True, "executor": "OFF"}))
         elif self.path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
-        elif self.path in ("/api/status", "/api/feed"):
+        elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
-            self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed()))
+            self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed() if self.path.endswith("feed") else queue_projection() if self.path.endswith("queue") else mailbox_projection()))
         else:
             self.sendb(404, '{"error":"not found"}')
     def do_POST(self):
@@ -401,7 +639,7 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
-        elif self.path == "/api/decision":
+        elif self.path in ("/api/decision", "/api/mailbox/compose"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
@@ -419,17 +657,64 @@ class H(BaseHTTPRequestHandler):
         if len(raw) != n:
             return self.sendb(400, '{"error":"truncated body"}')
         if self.path == "/hook":
+            payload = None
             try:
-                d = validate_feed(json.loads(raw))
+                payload = json.loads(raw)
+                d = validate_feed(payload)
             except Exception:
                 d = None
+            # Each optional projection is validated in isolation: a
+            # malformed queue/mailbox snapshot keeps its last valid copy
+            # and never blocks the core feed or the other projection.
+            q = mb = None
+            if isinstance(payload, dict) and "queue" in payload:
+                try: q = validate_queue(payload["queue"])
+                except Exception: q = None
+            if isinstance(payload, dict) and "mailbox" in payload:
+                try: mb = validate_mailbox(payload["mailbox"])
+                except Exception: mb = None
             if d is None:
                 EVENTS.append({"ts": int(time.time()), "event": "feed rejected: invalid schema"})
                 return self.sendb(400, '{"error":"invalid feed schema"}')
             with LOCK:
                 atomic_write(FEED, d)
+                if q is not None:
+                    atomic_write(QUEUE, q)
+                if mb is not None:
+                    atomic_write(MAILBOX, mb)
             EVENTS.append({"ts": int(time.time()), "event": "feed updated"})
             return self.sendb(200, '{"ok":true,"feed":true}')
+
+        if self.path == "/api/mailbox/compose":
+            # Proxy to the SAME mailbox backend (owns auth/audit/kill-switch);
+            # ORBITAL never stores mailbox credentials or duplicates audit.
+            url = _env("ORBITAL_MAILBOX_COMPOSE_URL")
+            send_tok = _env("ORBITAL_MAILBOX_SEND_TOKEN")
+            if not send_tok or not _authed(self.headers.get("X-Orbital-Send", ""), send_tok):
+                return self.sendb(403, '{"error":"separate send permission required"}')
+            if not url:
+                return self.sendb(503, '{"error":"mailbox compose backend not configured"}')
+            try:
+                d = json.loads(raw)
+            except Exception:
+                return self.sendb(400, '{"error":"bad json"}')
+            if not isinstance(d, dict) or not isinstance(d.get("recipient"), str) or d.get("recipient") not in (PERSONAS - {"muse"}) \
+               or not _s(d.get("subject"), 200) or not d["subject"] \
+               or not _s(d.get("body"), 8000) or not d["body"]:
+                return self.sendb(400, '{"error":"bad compose"}')
+            import urllib.request
+            req = urllib.request.Request(url, method="POST",
+                data=json.dumps({"sender": "muse", "recipient": d["recipient"],
+                                 "subject": d["subject"], "body": d["body"]}).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + _env("ORBITAL_MAILBOX_TOKEN")})
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *a, **k): return None
+            try:
+                with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as resp:
+                    return self.sendb(resp.status, resp.read(65536))
+            except Exception:
+                return self.sendb(502, '{"error":"mailbox backend unreachable"}')
         if self.path == "/api/decision":  # record-only, never executes
             try:
                 d = json.loads(raw)

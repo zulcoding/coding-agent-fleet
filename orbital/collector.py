@@ -16,12 +16,41 @@ def _repos():
 REPOS = _repos()
 
 def gh_prs(repo):
-    r = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "10",
-                        "--json", "number,title,headRefName,headRefOid,additions,deletions,url,updatedAt,statusCheckRollup"],
-                       capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
+    try:
+        r = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "10",
+                            "--json", "number,title,headRefName,headRefOid,additions,deletions,url,updatedAt,statusCheckRollup"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None
+        prs = json.loads(r.stdout or "[]")
+    except Exception:
         return None
-    return json.loads(r.stdout or "[]")
+    return prs if isinstance(prs, list) else None
+
+def _producer_ts(raw, path, now):
+    """Snapshot time is the PRODUCER's, never polling time: an old producer
+    file must age to STALE, not look FRESH forever. Prefer an explicit
+    producer timestamp in the payload; fall back to file mtime."""
+    if isinstance(raw, dict):
+        for k in ("collected_at", "snapshot_at", "generated_at"):
+            v = raw.get(k)
+            if type(v) is int and 0 < v <= now + 300:
+                return min(v, now)
+    try:
+        return min(int(os.path.getmtime(path)), now)
+    except Exception:
+        return now
+
+def _safe(fn):
+    """Isolate one optional projection: malformed input returns None
+    (previous snapshot ages honestly) instead of stopping the collector."""
+    try:
+        return fn()
+    except Exception:
+        return None
+
+def _int(v, default=0):
+    return v if type(v) is int else default
 
 def ci_status(pr):
     """Missing/neutral/skipped checks are never a pass; pass needs >=1 SUCCESS."""
@@ -58,6 +87,97 @@ def reviewer_gates(name, repo, pr, sc):
                     "repo": repo, "pr": pr["number"], "sha": pr["headRefOid"],
                     "reviewer": reviewer, "score": score})
     return out
+
+def queue_snapshot(now=None):
+    """Real agent-queue projection from VM state.json (whitelist fields,
+    never claim_token/brief). None when state unreadable -> hook keeps
+    previous snapshot, which ages to STALE/OFFLINE honestly."""
+    now = int(now or time.time())
+    path = os.path.expanduser(os.environ.get(
+        "ORBITAL_QUEUE_STATE", "~/workspace/agent-queue/state.json"))
+    try:
+        raw = json.load(open(path))
+        jobs = raw["jobs"]
+    except Exception:
+        return None
+    if not isinstance(jobs, list) or any(not isinstance(j, dict) for j in jobs):
+        return None
+    counts, out = {}, []
+    native = external = 0
+    for j in jobs:
+        st = j.get("status")
+        counts[st] = counts.get(st, 0) + 1
+        if st in ("running", "suspect"):
+            if j.get("external_lane"): external += 1
+            else: native += 1
+    order = {"running": 0, "suspect": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
+    for j in sorted(jobs, key=lambda x: (order.get(x.get("status"), 9),
+                                         x.get("priority") if type(x.get("priority")) is int else 9,
+                                         -_int(x.get("created"))))[:50]:
+        o = {"id": str(j.get("id", ""))[:64], "dedupe": str(j.get("dedupe", ""))[:160],
+             "owner_thread": str(j.get("owner_thread", ""))[:120],
+             "priority": j.get("priority") if j.get("priority") in (0, 1, 2, 3) else 3,
+             "category": j.get("category") if j.get("category") in ("worker", "watcher", "reserve") else "worker",
+             "title": str(j.get("title", ""))[:200], "status": j.get("status"),
+             "created": _int(j.get("created")), "attempts": _int(j.get("attempts")),
+             "dispatcher": j.get("owner_dispatcher") if isinstance(j.get("owner_dispatcher"), str) else None,
+             "lease_until": _int(j.get("lease_until"))}
+        if j.get("status") == "running" and o["lease_until"]:
+            # lease = last heartbeat + 1800s in queue.py
+            o["heartbeat_age_s"] = max(0, now - (o["lease_until"] - 1800))
+        if j.get("result"):
+            o["result"] = str(j["result"])[:500]
+        out.append(o)
+    try:
+        load1 = round(os.getloadavg()[0], 2)
+        mem = {}
+        for l in open("/proc/meminfo"):
+            k, v = l.split(":"); mem[k] = int(v.split()[0])
+        avail = round(mem.get("MemAvailable", 0) / 1048576, 2)
+        st = os.statvfs("/tmp"); tmp = round(100 * (1 - st.f_bavail / st.f_blocks), 1) if st.f_blocks else 0
+    except Exception:
+        load1, avail, tmp = 0, 0, 0
+    level = 2 if (load1 > 20 or avail < 1 or tmp > 95) else 1 if (load1 > 12 or avail < 1.5 or tmp > 85) else 0
+    return {"collected_at": _producer_ts(raw, path, now),
+            "counts": {k: counts.get(k, 0) for k in ("queued", "running", "suspect", "done", "failed", "cancelled")},
+            "capacity": {"native_used": native, "external_used": external, "slots_used": native,
+                         "max_running": 6, "external_cap": 4, "worker_cap": 4,
+                         "watcher_cap": 1, "reserve_cap": 1},
+            "pressure": {"level": level, "load1": load1, "mem_avail_gib": avail, "tmp_pct": tmp},
+            "jobs": out}
+
+
+def mailbox_snapshot(now=None):
+    """Mailbox metadata projection from ORBITAL_MAILBOX_SNAPSHOT JSON file
+    (list of messages or {messages:[...]}); whitelist, body never sent.
+    None when unreadable -> previous snapshot ages honestly."""
+    now = int(now or time.time())
+    path = os.path.expanduser(os.environ.get("ORBITAL_MAILBOX_SNAPSHOT", ""))
+    if not path:
+        return None
+    try:
+        raw = json.load(open(path))
+        msgs = raw["messages"] if isinstance(raw, dict) else raw
+    except Exception:
+        return None
+    if not isinstance(msgs, list):
+        return None
+    out = []
+    for m in msgs[-200:]:
+        if not isinstance(m, dict):
+            continue
+        ts = m.get("ts") if type(m.get("ts")) is int else m.get("created")
+        if type(ts) is not int or not isinstance(m.get("sender"), str) \
+           or not isinstance(m.get("recipient"), str):
+            continue  # malformed entry skipped, never stops the collector
+        out.append({"id": str(m.get("id", ""))[:64],
+                    "sender": m.get("sender"), "recipient": m.get("recipient"),
+                    "subject": str(m.get("subject", ""))[:200],
+                    "ts": ts,
+                    "thread_id": str(m.get("thread_id") or m.get("id", ""))[:64],
+                    "done": bool(m.get("done"))})
+    # Producer timestamp, not polling time: stale mailbox ages to STALE.
+    return {"collected_at": _producer_ts(raw, path, now), "messages": out}
 
 def main():
     scores = {}
@@ -98,6 +218,12 @@ def main():
         transcript.append("Tidak ada PR terbuka di repo terpantau saat collect terakhir.")
     feed = {"projects": projects, "gates": gates, "approval": approval,
             "transcript": transcript[:30], "pr_total": total, "collected_at": int(time.time())}
+    q = _safe(queue_snapshot)
+    if q is not None:
+        feed["queue"] = q
+    mb = _safe(mailbox_snapshot)
+    if mb is not None:
+        feed["mailbox"] = mb
     token = ""
     for line in open(os.path.join(BASE, "hook.env")):
         if line.startswith("ORBITAL_HOOK_TOKEN="):

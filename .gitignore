@@ -7,3 +7,8 @@ tokens.json
 **/tokens.json
 !examples/tokens.example.json
 !.gitignore
+
+orbital/queue.json
+orbital/feed.json
+orbital/mailbox.json
+__pycache__/
