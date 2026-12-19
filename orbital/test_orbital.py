@@ -540,5 +540,24 @@ class Dot76Regression(HttpAuthDecision):
             now = open(p, "rb").read() if os.path.exists(p) else None
             self.assertEqual(now, DEFAULT_SENTINEL[n], f"default {n} path was written by tests")
 
+class HubSingleton(unittest.TestCase):
+    def test_concurrent_first_hub_calls_share_one_instance(self):
+        import threading
+        tmp = tempfile.mkdtemp()
+        old_base, old_hub = orbital.BASE, orbital._hub
+        orbital.BASE, orbital._hub = tmp, None
+        try:
+            barrier = threading.Barrier(8); got = []
+            def grab():
+                barrier.wait(5); got.append(orbital.hub())
+            ts = [threading.Thread(target=grab) for _ in range(8)]
+            [t.start() for t in ts]; [t.join(5) for t in ts]
+            self.assertEqual(len(got), 8)
+            self.assertTrue(all(h is got[0] for h in got))
+        finally:
+            if orbital._hub is not None:
+                orbital._hub.db.close()
+            orbital.BASE, orbital._hub = old_base, old_hub
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
