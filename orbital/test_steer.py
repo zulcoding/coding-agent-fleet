@@ -4,9 +4,9 @@ Executor OFF / zero outbound: the adapter raises if ever called, so
 any steer path reaching it fails the test. Fake clock via Hub(now=).
 """
 import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unittest.mock import patch
 
-os.environ.setdefault("ORBITAL_OPERATOR_TOKEN", "op-test")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hub as hubmod
 import orbital
 
@@ -241,20 +241,28 @@ class SteerHubTest(unittest.TestCase):
 class SteerHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
-        cls.old = (orbital.BASE, orbital._hub, orbital.EXECUTOR_ON)
-        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.tmp, None, False
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        patcher = patch.multiple(orbital, BASE=tmp.name, _hub=None,
+                                 EXECUTOR_ON=False, OPERATOR_TOKEN=cls.OP["X-Orbital-Operator"])
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+        cls.addClassCleanup(cls.close_hub)
         from http.server import ThreadingHTTPServer
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), orbital.H)
+        cls.srv.daemon_threads = False  # join workers before restoring globals
+        cls.addClassCleanup(cls.srv.server_close)
         cls.port = cls.srv.server_address[1]
         cls.thread = threading.Thread(target=cls.srv.serve_forever,
-                                      daemon=True)
+                                      kwargs={"poll_interval": 0.01}, daemon=True)
         cls.thread.start()
+        cls.addClassCleanup(cls.thread.join)
+        cls.addClassCleanup(cls.srv.shutdown)
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.shutdown()
-        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.old
+    @staticmethod
+    def close_hub():
+        if orbital._hub is not None:
+            orbital._hub.db.close()
 
     def req(self, method, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -268,9 +276,9 @@ class SteerHttpTest(unittest.TestCase):
         opener = urllib.request.build_opener(NoRedirect)
         try:
             with opener.open(r, timeout=5) as resp:
-                return resp.status, dict(resp.headers), resp.read()
+                return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as e:
-            return e.code, dict(e.headers), e.read()
+            return e.code, e.headers, e.read()
 
     OP = {"X-Orbital-Operator": "op-test",
           "Content-Type": "application/json"}
@@ -309,7 +317,8 @@ class SteerHttpTest(unittest.TestCase):
         code, headers, raw = self.req("POST", "/api/operator/session",
                                       {}, self.OP)
         self.assertEqual(code, 200, raw)
-        cookie = headers["Set-Cookie"]
+        cookie = next(c for c in headers.get_all("Set-Cookie")
+                      if c.startswith("orbital_operator="))
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         token = cookie.split(";")[0].split("=", 1)[1]
@@ -347,10 +356,11 @@ class SteerHttpTest(unittest.TestCase):
         url = json.loads(raw)["url"]
         code, _, _ = self.req("GET", url)  # opaque id is not auth
         self.assertEqual(code, 401)
-        code, headers, _ = self.req("GET", url, headers=self.OP)
-        self.assertEqual(code, 302)
-        self.assertEqual(headers["Location"], "/#session=sess9")
-        self.assertEqual(headers["Cache-Control"], "no-store")
+        for target in (url, url + "?x=1"):
+            code, headers, _ = self.req("GET", target, headers=self.OP)
+            self.assertEqual(code, 302)
+            self.assertEqual(headers["Location"], "/#session=sess9")
+            self.assertEqual(headers["Cache-Control"], "no-store")
         code, _, _ = self.req("GET", "/s/" + "x" * 32, headers=self.OP)
         self.assertEqual(code, 404)
 
@@ -371,7 +381,9 @@ class SteerHttpTest(unittest.TestCase):
     def test_cookie_read_projections_but_not_writes(self):
         code, headers, raw = self.req("POST", "/api/operator/session",
                                       {}, self.OP)
-        token = headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        cookie = next(c for c in headers.get_all("Set-Cookie")
+                      if c.startswith("orbital_operator="))
+        token = cookie.split(";")[0].split("=", 1)[1]
         csrf = json.loads(raw)["csrf"]
         ck = {"Cookie": f"orbital_operator={token}"}
         for path in ("/api/acp", "/api/status", "/api/feed"):

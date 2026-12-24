@@ -39,6 +39,45 @@ A job is only marked taken when a worker is actually active and successfully cla
 
 A web console shows the fleet, the broker queue, jobs, and capabilities, with a dark/light toggle. It is a view over the broker — it does not bypass claim, permission, or job recording.
 
+## ORBITAL console: first admin and login
+
+The [stdlib ORBITAL console](orbital/README.md) is separate from the Bun broker
+console. Its executor remains **OFF by default**; installing an admin does not
+turn it on.
+
+1. Put a high-entropy `ORBITAL_BOOTSTRAP_SECRET` in the server's `orbital.env`
+   (mode `600`; never commit or log its contents). Use the console over private
+   HTTPS. If TLS terminates at a reverse proxy, preserve the public `Host`,
+   overwrite `X-Forwarded-Proto`, and block direct access to the origin server.
+   `ORBITAL_COOKIE_SECURE=1` can also enforce Secure cookies.
+2. Open `/install` (alias `/setup`) and enter the bootstrap secret, username
+   (3–64 letters, digits, `_`, `.` or `-`), and a strong password of at least
+   12 characters. Without the secret, setup is disabled. A successful install
+   creates the only account in `hub.db` and signs you in. Thereafter `/install`
+   redirects to `/login` and the setup API refuses a second installation.
+   `/api/auth/state` exposes only the `installed` boolean.
+3. Remove the bootstrap secret from server config and the service environment
+   after installation (rotate it if retained under your operational policy).
+   This does not delete the account. Use `/login` for subsequent sessions and
+   the console's **Logout** button to revoke the current cookie session.
+
+Passwords are salted and stored as scrypt hashes. Ten consecutive wrong
+passwords lock the account for five minutes in SQLite. In-memory limits reject
+further attempts for the remainder of a ten-minute window after five setup
+failures per peer IP or ten login failures per peer IP. All usernames share
+that peer's login budget, so even correct credentials receive HTTP 429 once
+it is exhausted. Behind a proxy, clients may share its peer IP for these
+limits. These limits do not block the header-token break-glass path.
+
+The 12-hour session cookie is HttpOnly and SameSite=Strict. The console reads
+its companion `orbital_csrf` cookie to send the CSRF header across tabs. The
+session authorizes reads and, with that header, the existing steer, deep-link,
+and logout writes. It **does not** authorize decision, mailbox compose, ACP,
+or hub writes: these
+still require `X-Orbital-Operator` and any separate send permission already
+required. The console's operator-token input still works; use
+`/?breakglass=1` to reach it before installation.
+
 ## Status
 
 Early prototype. The broker, capability manifests, tokens, and console are being built in this repo. See the issues for the current plan.

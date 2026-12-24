@@ -12,7 +12,7 @@ Contract (Slice0, see EXECUTOR-CONTRACT.md):
 - Every accepted/rejected command appends an audit row (no secrets).
 Stdlib only. Executor stays OFF unless ORBITAL_EXECUTOR=1 (orbital.py).
 """
-import hashlib, hmac, inspect, json, os, re, secrets, sqlite3, threading, time, uuid
+import base64, hashlib, hmac, inspect, json, os, re, secrets, sqlite3, threading, time, uuid
 
 STALL_AFTER = 30  # seconds without heartbeat -> STALLED
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -23,6 +23,13 @@ STEER_ID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 DEEP_LINK_RE = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
 STEER_TERMINAL = {"ACKED", "CANCELLED", "EXPIRED"}
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+OPERATOR_USERNAME_RE = re.compile(r"[A-Za-z0-9_.-]{3,64}")
+_COMMON_PASSWORDS = {"123456789012", "1234567890123456", "password1234",
+                     "password123!", "password123456", "passwordpassword",
+                     "qwerty123456", "admin12345678", "letmeinletmein", "changeme1234"}
+_SCRYPT_PARAMS = (16384, 8, 1)
+_OPERATOR_MAX_FAILURES = 10
+_OPERATOR_LOCK_SECONDS = 300
 
 
 def _ulid(now_s):
@@ -39,6 +46,47 @@ def _ulid(now_s):
 
 def _sha256(s):
     return hashlib.sha256(s.encode()).hexdigest()
+
+
+def _password_bytes(password):
+    if isinstance(password, str):
+        try:
+            return password.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+    return None
+
+
+def _operator_scrypt(password, salt):
+    n, r, p = _SCRYPT_PARAMS
+    return hashlib.scrypt(password, salt=salt, n=n, r=r, p=p, dklen=32)
+
+
+def _operator_password_hash(password):
+    salt = secrets.token_bytes(16)
+    digest = _operator_scrypt(password, salt)
+    fields = ("scrypt", *map(str, _SCRYPT_PARAMS),
+              base64.b64encode(salt).decode("ascii"),
+              base64.b64encode(digest).decode("ascii"))
+    return "$".join(fields)
+
+
+def _operator_password_matches(password, encoded):
+    # Unknown users (and malformed stored hashes) still do one full KDF.
+    salt, digest = bytes(16), bytes(32)
+    valid = False
+    if encoded is not None:
+        try:
+            algo, n, r, p, salt64, hash64 = encoded.split("$")
+            if algo == "scrypt" and (n, r, p) == tuple(map(str, _SCRYPT_PARAMS)):
+                stored_salt = base64.b64decode(salt64, validate=True)
+                stored_digest = base64.b64decode(hash64, validate=True)
+                if len(stored_salt) == 16 and len(stored_digest) == 32:
+                    salt, digest, valid = stored_salt, stored_digest, True
+        except (AttributeError, ValueError):
+            pass
+    matches = hmac.compare_digest(_operator_scrypt(password or b"", salt), digest)
+    return valid and password is not None and matches
 
 
 class AdapterUnknown(Exception):
@@ -168,9 +216,15 @@ class Hub:
             CREATE TABLE IF NOT EXISTS deep_links(
               id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
               created_at REAL NOT NULL, expires_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS operator_users(
+              id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE,
+              pw_hash TEXT NOT NULL, created_at REAL NOT NULL,
+              failed_count INTEGER NOT NULL DEFAULT 0,
+              locked_until REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS operator_sessions(
               token_hash TEXT PRIMARY KEY, csrf_hash TEXT NOT NULL,
-              created_at REAL NOT NULL, expires_at REAL NOT NULL);
+              created_at REAL NOT NULL, expires_at REAL NOT NULL,
+              username TEXT);
             """.split(";"):
                 if stmt.strip():
                     self.db.execute(stmt)
@@ -191,6 +245,10 @@ class Hub:
             if "claimed_at" not in cols:  # adapter claimed admission once
                 self.db.execute(
                     "ALTER TABLE in_flight ADD COLUMN claimed_at REAL")
+            session_cols = [r[1] for r in
+                            self.db.execute("PRAGMA table_info(operator_sessions)")]
+            if "username" not in session_cols:
+                self.db.execute("ALTER TABLE operator_sessions ADD COLUMN username TEXT")
 
     def _audit(self, actor, action, node_id, session_id, epoch, ok, detail):
         self.db.execute(
@@ -1189,8 +1247,65 @@ class Hub:
                 return None
             return row["session_id"]
 
+    # --- Initial operator credentials (one account, no replacement route) ---
+    def has_operator_user(self):
+        with self.lock:
+            return self.db.execute(
+                "SELECT 1 FROM operator_users WHERE id=1").fetchone() is not None
+
+    def create_first_operator_user(self, username, password):
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT 1 FROM operator_users WHERE id=1").fetchone():
+                raise HubError(409, "operator already installed")
+            if not isinstance(username, str) or not OPERATOR_USERNAME_RE.fullmatch(username):
+                raise HubError(400, "bad username")
+            pw = _password_bytes(password)
+            if pw is None or len(password) < 12:
+                raise HubError(400, "weak password")
+            folded = password.casefold()
+            if folded == username.casefold() or folded in _COMMON_PASSWORDS:
+                raise HubError(400, "weak password")
+            self.db.execute(
+                "INSERT INTO operator_users(id,username,pw_hash,created_at) VALUES(1,?,?,?)",
+                (username, _operator_password_hash(pw), self.now()))
+            self._audit("operator", "operator_user_create", None, None, None,
+                        True, "initial operator installed")
+
+    def verify_operator_password(self, username, password):
+        row = None
+        if isinstance(username, str) and OPERATOR_USERNAME_RE.fullmatch(username):
+            with self.lock:
+                row = self.db.execute(
+                    "SELECT pw_hash FROM operator_users WHERE username=?",
+                    (username,)).fetchone()
+        encoded = row["pw_hash"] if row is not None else None
+        # Keep the expensive KDF outside both the SQLite write transaction
+        # and Hub lock. Re-read credential/lock state before applying a result.
+        matches = _operator_password_matches(_password_bytes(password), encoded)
+        if row is None:
+            return False
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT pw_hash,failed_count,locked_until FROM operator_users WHERE username=?",
+                (username,)).fetchone()
+            now = self.now()
+            if row is None or row["pw_hash"] != encoded or now < row["locked_until"]:
+                return False
+            if matches:
+                failures, until = 0, 0
+            else:
+                # An expired lock starts a fresh set of consecutive failures.
+                failures = (0 if row["locked_until"] else row["failed_count"]) + 1
+                until = now + _OPERATOR_LOCK_SECONDS if failures >= _OPERATOR_MAX_FAILURES else 0
+            self.db.execute(
+                "UPDATE operator_users SET failed_count=?,locked_until=? WHERE id=1",
+                (failures, until))
+            return matches
+
     # --- Operator cookie sessions (hashes only at rest) ---
-    def create_operator_session(self, ttl_s=43200):
+    def create_operator_session(self, ttl_s=43200, username=None):
         if type(ttl_s) not in (int, float) \
                 or not (60 <= ttl_s <= 604800):
             raise HubError(400, "bad ttl_s")
@@ -1199,8 +1314,9 @@ class Hub:
         with self.lock, self.db:
             t = self.now()
             self.db.execute(
-                "INSERT INTO operator_sessions VALUES(?,?,?,?)",
-                (_sha256(token), _sha256(csrf), t, t + ttl_s))
+                "INSERT INTO operator_sessions(token_hash,csrf_hash,created_at,expires_at,username)"
+                " VALUES(?,?,?,?,?)",
+                (_sha256(token), _sha256(csrf), t, t + ttl_s, username))
         return {"token": token, "csrf": csrf, "expires_at": t + ttl_s,
                 "max_age": int(ttl_s)}
 
@@ -1219,7 +1335,7 @@ class Hub:
                     (_sha256(token),))
                 return None
             return {"csrf_hash": row["csrf_hash"],
-                    "expires_at": row["expires_at"]}
+                    "expires_at": row["expires_at"], "username": row["username"]}
 
     def verify_operator_csrf(self, token, csrf):
         sess = self.validate_operator_session(token)

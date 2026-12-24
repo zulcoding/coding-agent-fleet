@@ -7,11 +7,16 @@ fleet/gate), dark black-grey tanpa hijau + light muted slate, mobile drawer.
 Approve push != merge != deploy.
 
 ## Auth (wajib)
-- `ORBITAL_OPERATOR_TOKEN` — viewer/operator: `GET /api/status`, `GET /api/feed`,
-  `POST /api/decision` butuh header `X-Orbital-Operator`. UI meminta token ini
-  (sessionStorage browser saja).
+- [Setup admin awal dan login](../README.md#orbital-console-first-admin-and-login):
+  `/install` memerlukan `ORBITAL_BOOTSTRAP_SECRET`; setelah admin dibuat, gunakan
+  `/login`. Cookie dapat membaca proyeksi, dan bersama CSRF mengizinkan steer,
+  deep-link, dan logout sesuai cakupan yang sudah ada.
+- `ORBITAL_OPERATOR_TOKEN` — header `X-Orbital-Operator` tetap bisa digunakan
+  untuk membaca dan wajib untuk decision, compose, aksi ACP, dan hub writes.
+  Token pengiriman tetap terpisah. UI menyimpan operator token hanya di sessionStorage.
 - `ORBITAL_HOOK_TOKEN` — token berbeda untuk `POST /hook` (Bearer).
-- Kedua token hanya di `orbital.env` mode 600 di server, tidak di repo/chat/log.
+- Simpan rahasia di `orbital.env` mode 600 di server, tidak di repo/chat/log.
+  Hapus rahasia bootstrap setelah instalasi.
 - Decision divalidasi terhadap approval server-held yang fresh (<=30m):
   repo+branch+full SHA+action+diff harus persis; demo/stale/mismatch ditolak 409;
   dedupe per tuple; persist atomik; atribusi `ORBITAL_OPERATOR_ID`.

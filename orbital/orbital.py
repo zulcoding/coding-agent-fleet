@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """ORBITAL Console — monitor cockpit + executor hub (OFF unless ORBITAL_EXECUTOR=1). Stdlib only.
-Auth: /api/status, /api/feed, /api/queue, /api/mailbox, /api/decision require operator token
-(X-Orbital-Operator header, env ORBITAL_OPERATOR_TOKEN). /hook requires
-separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
+Auth: operator header token or cookie session for read projections;
+decision, mailbox/ACP and hub writes require the operator header token.
+/hook requires separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
 import collections, hashlib, hmac, json, os, re, threading, time, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlsplit, parse_qs, quote
 PORT = int(os.environ.get("ORBITAL_PORT", "3020"))
 START = time.time()
 EVENTS = collections.deque(maxlen=50)
@@ -26,15 +26,58 @@ STATUSES = {"running", "passed", "pending", "failed", "stale", "offline"}
 ACTIONS = {"PUSH", "MERGE-GATE", "MERGE", "DEPLOY"}
 FEED_MAX_AGE = 1800  # 30m freshness for decisions/fresh label
 MAX_POST_BYTES = 65536
+_AUTH_FORMS = ("/api/auth/setup", "/api/auth/login")
+_AUTH_LOGOUTS = ("/api/auth/logout", "/api/operator/logout")
+_AUTH_PATHS = (*_AUTH_FORMS, *_AUTH_LOGOUTS, "/api/operator/session",
+               "/api/auth/state", "/install", "/setup", "/login")
+_LOGIN_FAILED = '{"error":"invalid credentials"}'
+
+
+class _AuthRateLimit:
+    def __init__(self, limit, window=600, capacity=4096, now=time.monotonic):
+        self.limit, self.window, self.capacity, self.now = limit, window, capacity, now
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    def reserve(self, key):
+        # Reserve a slot before credential work, so parallel failures cannot
+        # all pass the same check. Do not evict live keys to admit new ones.
+        with self.lock:
+            now = self.now()
+            entry = self.entries.get(key)
+            if entry is None or entry[0] <= now:
+                if entry is None and len(self.entries) >= self.capacity:
+                    self.entries = {k: v for k, v in self.entries.items() if v[0] > now}
+                    if len(self.entries) >= self.capacity:
+                        return None
+                entry = self.entries[key] = [now + self.window, 0]
+            if entry[1] >= self.limit:
+                return None
+            entry[1] += 1
+            return entry
+
+    def release(self, key, entry):
+        with self.lock:
+            if self.entries.get(key) is entry:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self.entries[key]
+
+
+_setup_limit = _AuthRateLimit(5)
+_login_limit = _AuthRateLimit(10)
+# scrypt uses ~16 MiB per call; keep room for the other request handlers.
+_auth_kdf_slots = threading.BoundedSemaphore(4)
 
 def _env(name):
     if os.environ.get(name):
         return os.environ[name]
     for pth in (os.path.join(BASE, "orbital.env"), "/etc/orbital.env"):
         try:
-            for line in open(pth):
-                if line.startswith(name + "="):
-                    return line.strip().split("=", 1)[1]
+            with open(pth) as f:
+                for line in f:
+                    if line.startswith(name + "="):
+                        return line.strip().split("=", 1)[1]
         except Exception:
             pass
     return ""
@@ -1124,6 +1167,7 @@ body{padding-bottom:84px}
 <span class="badge">MONITOR-ONLY</span><span class="badge">EXECUTOR <b>OFF</b></span>
 <span class="badge" id="fresh">freshness: …</span><span class="spacer"></span>
 <input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token">
+<a href="/login">Login</a><button id="logout">Logout</button>
 <button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
 <button id="theme" aria-label="Ganti tema">Light</button></header>
 <div class="scrim" id="scrim"></div>
@@ -1191,7 +1235,11 @@ const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ 
 let approval=null,decisions={},feedCache=null,selected=0;
 const approvalKey=a=>a?[a.repo,a.pr,a.branch,a.sha,a.action,a.additions,a.deletions].join('|'):'';
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
-const authFetch=(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),'X-Orbital-Operator':opTok()}});
+const authFetch=(u,o={})=>{
+const headers=new Headers(o.headers);headers.set('X-Orbital-Operator',opTok());
+const csrf=document.cookie.match(/(?:^|;\s*)orbital_csrf=([^;]+)/)?.[1]||sessionStorage.getItem('orbitalCsrf');
+if(csrf)headers.set('X-Orbital-CSRF',csrf);
+return fetch(u,{...o,headers})};
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const stHtml=s=>`<span class="st ${esc(s)}">${icon[s]||esc(s)}</span>`;
 function selProject(){return (feedCache&&feedCache.projects||[])[selected]||null}
@@ -1445,7 +1493,7 @@ async function load(){let s,f;loadQueue();loadMailbox();loadAcp();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
 [s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}
-catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — masukkan operator token / data lama mungkin stale';return}
+catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — login atau masukkan operator token / data lama mungkin stale';return}
 $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB';
 const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
 $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
@@ -1482,8 +1530,82 @@ $('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='da
 const close=()=>{if(!$('left').classList.contains('open'))return;$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
 $('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open');$('menuBtn').setAttribute('aria-expanded','true');$('filter').focus()};
 $('scrim').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
-load();setInterval(load,45000);
+$('logout').onclick=async()=>{
+const b=$('logout');b.disabled=true;
+try{const r=await authFetch('/api/auth/logout',{method:'POST',body:'{}'});
+if(!r.ok)throw new Error('HTTP '+r.status);
+for(const key of ['orbitalCsrf','orbitalOp','orbitalAcpSend','orbitalSend'])sessionStorage.removeItem(key);
+location.assign('/login')}
+catch(e){const note=$('refreshErr');note.style.display='';note.textContent='× Logout gagal ('+e.message+')';b.disabled=false}};
+async function initAuth(){
+try{const r=await fetch('/api/auth/state');
+// Preserve token-only access, including existing session deep links, before install.
+const breakGlass=new URLSearchParams(location.search).get('breakglass')==='1'||opTok()||location.hash.startsWith('#session=');
+if(r.ok&&(await r.json()).installed===false&&!breakGlass){location.replace('/install');return}}
+catch(e){} // An unavailable auth-state endpoint must not disable token access.
+load();setInterval(load,45000)}
+initAuth();
 </script></body></html>"""
+
+
+_AUTH_PAGE = """<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s · ORBITAL</title><style>
+*{box-sizing:border-box}html{color-scheme:dark}body{margin:0;padding:16px;background:#0c111b;color:#e9eefb;font:16px/1.5 system-ui,sans-serif}
+main{max-width:26rem;margin:clamp(16px,7vh,72px) auto 0;padding:20px;background:#151e2e;border:1px solid #3b4964;border-radius:14px}
+h1{font-size:1.5rem;margin:0}p{margin:.55rem 0 1rem;color:#b9c7de}label{display:block;margin-top:12px}
+input,button{width:100%%;font:inherit;padding:10px 12px;border:1px solid #526383;border-radius:8px}input{background:#0c111b;color:inherit}
+button{margin-top:16px;background:#96baff;color:#101a30;font-weight:bold;cursor:pointer}button:disabled{opacity:.6}
+a{color:#a8c7ff}#error{color:#ffb6b6;margin-bottom:0}#error:empty{display:none}
+</style></head><body><main><h1>%s</h1>%s</main></body></html>"""
+
+_AUTH_FORM = """<noscript><p>Aktifkan JavaScript untuk melanjutkan.</p></noscript>
+<form method="post" action="%s">
+%s<label for="username">Nama pengguna</label>
+<input id="username" name="username" autocomplete="username" maxlength="64" autocapitalize="none" spellcheck="false" required>
+<label for="password">Kata sandi</label>
+<input id="password" name="password" type="password" autocomplete="%s" %s required>
+%s<button id="submit" disabled>%s</button>
+<p id="error" role="alert"></p></form>
+<script>
+const form=document.querySelector('form'),submit=document.getElementById('submit');
+const read=id=>document.getElementById(id).value;
+form.addEventListener('submit',async e=>{
+  e.preventDefault();if(submit.disabled)return;
+  const note=document.getElementById('error');note.textContent='';
+  const body={username:read('username'),password:read('password')};
+  if(document.getElementById('confirm')){
+    if(body.password!==read('confirm')){note.textContent='Konfirmasi kata sandi tidak cocok.';return}
+    body.bootstrap_secret=read('bootstrap');
+  }
+  submit.disabled=true;
+  try{
+    const r=await fetch(form.action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok){note.textContent=({400:'Periksa nama pengguna dan kata sandi.',401:'Kredensial tidak valid.',409:'Admin sudah dibuat. Buka halaman login.',429:'Terlalu banyak percobaan. Coba lagi nanti.',503:'Layanan belum tersedia.'})[r.status]||'Permintaan gagal.';return}
+    sessionStorage.setItem('orbitalCsrf',(await r.json()).csrf);location.replace('/');
+  }catch(e){note.textContent='Tidak dapat melanjutkan. Coba lagi.'}
+  finally{submit.disabled=false}
+});
+submit.disabled=false;
+</script>"""
+
+
+def _auth_page(setup, enabled):
+    title = "Buat admin ORBITAL" if setup else "Login ORBITAL"
+    if setup and not enabled:
+        content = "<p>Setup dinonaktifkan. Minta operator server mengatur rahasia bootstrap.</p>"
+    else:
+        content = ("<p>Gunakan rahasia bootstrap dari operator server. Nama pengguna 3–64 karakter (huruf, angka, titik, garis bawah atau tanda hubung). Kata sandi minimal 12 karakter.</p>"
+                   if setup else "<p>Decision, compose, dan aksi ACP tetap memerlukan operator token dan, bila berlaku, send token terpisah.</p>")
+        content += _AUTH_FORM % (
+            _AUTH_FORMS[0] if setup else _AUTH_FORMS[1],
+            '<label for="bootstrap">Rahasia bootstrap</label><input id="bootstrap" type="password" autocomplete="off" required>' if setup else "",
+            "new-password" if setup else "current-password",
+            'minlength="12"' if setup else "",
+            '<label for="confirm">Konfirmasi kata sandi</label><input id="confirm" type="password" autocomplete="new-password" minlength="12" required>' if setup else "",
+            "Buat admin" if setup else "Masuk")
+    content += '<p><a href="/?breakglass=1">Buka konsol dengan operator token</a></p>'
+    return _AUTH_PAGE % (title, title, content)
 
 
 class H(BaseHTTPRequestHandler):
@@ -1497,6 +1619,12 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", len(b))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            path = ""
+        if path in _AUTH_PATHS:
+            self.send_header("Cache-Control", "no-store")
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
@@ -1529,12 +1657,126 @@ class H(BaseHTTPRequestHandler):
             return h.verify_operator_csrf(
                 token, self.headers.get("X-Orbital-CSRF") or "")
         return h.validate_operator_session(token) is not None
+    def _session_cookies(self, token="", csrf="", max_age=0):
+        attrs = f"SameSite=Strict; Path=/; Max-Age={max_age}"
+        if _env("ORBITAL_COOKIE_SECURE") == "1" or (
+                self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"):
+            attrs += "; Secure"
+        # Tabs can read the CSRF value, but the server still verifies the
+        # explicit header against the session's stored hash, not this cookie.
+        return (("Set-Cookie", f"orbital_operator={token}; HttpOnly; {attrs}"),
+                ("Set-Cookie", f"orbital_csrf={csrf}; {attrs}"))
+    def _session_response(self, code, sess, username=None):
+        body = {"csrf": sess["csrf"], "expires_at": sess["expires_at"]}
+        if username is not None:
+            body["username"] = username
+        return self.sendb(code, json.dumps(body), headers=self._session_cookies(
+            sess["token"], sess["csrf"], sess["max_age"]))
+    def _auth_origin_ok(self):
+        origins = self.headers.get_all("Origin", [])
+        if not origins:
+            return True
+        hosts = self.headers.get_all("Host", [])
+        if len(origins) != 1 or len(hosts) != 1:
+            return False
+        origin, host = origins[0], hosts[0]
+        try:
+            parsed = urlsplit(origin)
+            return (parsed.scheme in ("http", "https") and parsed.netloc
+                    and parsed.username is None and not any((parsed.path, parsed.query, parsed.fragment))
+                    and origin == origin.strip() and not any(c.isspace() for c in origin)
+                    and parsed.netloc.lower() == host.lower())
+        except ValueError:
+            return False
+    def _read_auth_body(self, n):
+        # An absolute deadline, even if the client trickles bytes within
+        # the socket's per-read timeout. read1 performs at most one read.
+        remaining, chunks = n, []
+        deadline = time.monotonic() + self.timeout
+        try:
+            while remaining:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(wait)
+                chunk = self.rfile.read1(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+        finally:
+            self.connection.settimeout(self.timeout)
+    def _auth_submit(self, raw, bootstrap):
+        from hub import HubError
+        try:
+            d = json.loads(raw)
+        except (ValueError, RecursionError):
+            d = None
+        if not isinstance(d, dict):
+            return self.sendb(400, '{"error":"expected JSON object"}')
+        ip = self.client_address[0]  # Socket peer, not a client-supplied IP header.
+        username, password = d.get("username"), d.get("password")
+        setup = self.path == "/api/auth/setup"
+        # All credential attempts from a peer share the login budget so
+        # the rate-limit response cannot distinguish known usernames.
+        limit = _setup_limit if setup else _login_limit
+        if not _auth_kdf_slots.acquire(blocking=False):
+            return self.sendb(429, '{"error":"too many attempts"}')
+        slot = None
+        failed = False
+        try:
+            slot = limit.reserve(ip)
+            if slot is None:
+                return self.sendb(429, '{"error":"too many attempts"}')
+            h = hub()
+            if setup:
+                given = d.get("bootstrap_secret")
+                try:
+                    secret_ok = isinstance(given, str) and hmac.compare_digest(
+                        given.encode("utf-8"), bootstrap.encode("utf-8"))
+                except UnicodeEncodeError:
+                    secret_ok = False
+                if not secret_ok:
+                    if h.has_operator_user():
+                        return self.sendb(409, '{"error":"operator already installed"}')
+                    failed = True
+                    return self.sendb(401, _LOGIN_FAILED)
+                try:
+                    h.create_first_operator_user(username, password)
+                except HubError as e:
+                    failed = e.code == 400
+                    return self.sendb(e.code, json.dumps({"error": e.msg}))
+            elif not h.verify_operator_password(username, password):
+                failed = True
+                return self.sendb(401, _LOGIN_FAILED)
+            sess = h.create_operator_session(username=username)
+            return self._session_response(201 if setup else 200, sess, username)
+        finally:
+            if slot is not None and not failed:
+                limit.release(ip, slot)
+            _auth_kdf_slots.release()
     def do_GET(self):
-        if self.path == "/healthz":
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError:
+            return self.sendb(400, '{"error":"bad request target"}')
+        path = parsed.path
+        if path == "/healthz":
             self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
-        elif self.path == "/":
+        elif path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
-        elif self.path == "/api/hub/reconciliations":
+        elif path == "/api/auth/state":
+            self.sendb(200, json.dumps({"installed": hub().has_operator_user()}))
+        elif path in ("/install", "/setup", "/login"):
+            setup = path != "/login"
+            installed = hub().has_operator_user()
+            if setup == installed:
+                return self.sendb(302, b"", headers=(
+                    ("Location", "/login" if setup else "/install"),))
+            enabled = not setup or bool(_env("ORBITAL_BOOTSTRAP_SECRET"))
+            self.sendb(200, _auth_page(setup, enabled), "text/html; charset=utf-8")
+        elif path == "/api/hub/reconciliations":
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
@@ -1545,33 +1787,30 @@ class H(BaseHTTPRequestHandler):
                     {"reconciliations": hub().reconciliations()}))
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
-        elif self.path.startswith("/api/hub/node/"):
+        elif path.startswith("/api/hub/node/"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
             from hub import HubError
             try:
-                self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
+                self.sendb(200, json.dumps(hub().node_state(path.rsplit("/", 1)[1])))
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
-        elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
+        elif path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
-            self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed() if self.path.endswith("feed") else queue_projection() if self.path.endswith("queue") else acp_projection() if self.path.endswith("acp") else mailbox_projection()))
-        elif urlparse(self.path).path == "/api/steer" or \
-                urlparse(self.path).path.startswith("/api/steer/") or \
-                urlparse(self.path).path.startswith("/s/"):
+            self.sendb(200, json.dumps(status() if path.endswith("status") else feed() if path.endswith("feed") else queue_projection() if path.endswith("queue") else acp_projection() if path.endswith("acp") else mailbox_projection()))
+        elif path == "/api/steer" or path.startswith(("/api/steer/", "/s/")):
             # Durable inbox reads + opaque deep link: operator auth
             # (header or cookie), id in URL is a locator, never auth.
             if not self._steer_auth():
                 return self.sendb(401, '{"error":"operator auth required"}',
                                   headers=(("Cache-Control", "no-store"),))
             from hub import HubError
-            parsed = urlparse(self.path)
             try:
-                if parsed.path.startswith("/s/"):
-                    sid = hub().resolve_deep_link(parsed.path[3:])
+                if path.startswith("/s/"):
+                    sid = hub().resolve_deep_link(path[3:])
                     if sid is None:
                         return self.sendb(
                             404, '{"error":"unknown deep link"}',
@@ -1580,13 +1819,13 @@ class H(BaseHTTPRequestHandler):
                         302, b"", headers=(
                             ("Location", "/#session=" + quote(sid)),
                             ("Cache-Control", "no-store")))
-                if parsed.path == "/api/steer":
+                if path == "/api/steer":
                     q = parse_qs(parsed.query)
                     return self.sendb(200, json.dumps({"steers": hub().list_steers(
                         session_id=(q.get("session_id") or [None])[0],
                         node_id=(q.get("node_id") or [None])[0])}))
                 return self.sendb(200, json.dumps(
-                    hub().get_steer(parsed.path.rsplit("/", 1)[1])))
+                    hub().get_steer(path.rsplit("/", 1)[1])))
             except HubError as e:
                 return self.sendb(e.code, json.dumps({"error": e.msg}))
         else:
@@ -1594,15 +1833,32 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         self._post()
     def _post(self):
-        # Authenticate BEFORE reading any body (unauth slow-body DoS guard).
-        if self.path == "/hook":
+        # Authenticate BEFORE reading any body, except the bounded pre-auth forms.
+        auth_form = self.path in _AUTH_FORMS
+        bootstrap = ""
+        if auth_form:
+            if not self._auth_origin_ok():
+                return self.sendb(403, '{"error":"origin not allowed"}')
+            if self.path == "/api/auth/setup":
+                if hub().has_operator_user():
+                    return self.sendb(409, '{"error":"operator already installed"}')
+                bootstrap = _env("ORBITAL_BOOTSTRAP_SECRET")
+                if not bootstrap:
+                    return self.sendb(503, '{"error":"setup disabled"}')
+            if len(self.headers.get_all("Content-Type", [])) != 1 or \
+                    self.headers.get_content_type() != "application/json":
+                return self.sendb(415, '{"error":"application/json required"}')
+            if self.headers.get_all("Transfer-Encoding") or \
+                    len(self.headers.get_all("Content-Length", [])) > 1:
+                return self.sendb(400, '{"error":"ambiguous request framing"}')
+        elif self.path == "/hook":
             if not _authed((self.headers.get("Authorization") or "").removeprefix("Bearer "), HOOK_TOKEN):
                 return self.sendb(401, '{"error":"unauthorized"}')
         elif self.path in ("/api/decision", "/api/mailbox/compose", "/api/hub/lease", "/api/hub/heartbeat", "/api/hub/command", "/api/hub/reconcile", "/api/acp/action", "/api/acp/reconcile", "/api/operator/session"):
             if not self._operator():
                 return self.sendb(401, '{"error":"operator auth required"}')
         elif self.path == "/api/steer" or self.path.startswith("/api/steer/") \
-                or self.path in ("/api/deep-link", "/api/operator/logout"):
+                or self.path == "/api/deep-link" or self.path in _AUTH_LOGOUTS:
             if not self._steer_auth(write=True):
                 return self.sendb(401, '{"error":"operator auth required"}')
         else:
@@ -1614,11 +1870,13 @@ class H(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_POST_BYTES:
             return self.sendb(413, '{"error":"too large"}')
         try:
-            raw = self.rfile.read(n)
+            raw = self._read_auth_body(n) if auth_form else self.rfile.read(n)
         except Exception:
             return self.sendb(408, '{"error":"body read deadline"}')
         if len(raw) != n:
             return self.sendb(400, '{"error":"truncated body"}')
+        if auth_form:
+            return self._auth_submit(raw, bootstrap)
         if self.path == "/hook":
             payload = None
             try:
@@ -1668,7 +1926,7 @@ class H(BaseHTTPRequestHandler):
                  "queue": q is not None, "mailbox": mb is not None,
                  "acp": acp is not None, "ignored": ignored}))
 
-        if self.path in ("/api/operator/session", "/api/operator/logout") \
+        if self.path == "/api/operator/session" or self.path in _AUTH_LOGOUTS \
                 or self.path == "/api/deep-link" \
                 or self.path == "/api/steer" \
                 or self.path.startswith("/api/steer/"):
@@ -1683,24 +1941,11 @@ class H(BaseHTTPRequestHandler):
                     return self.sendb(400, '{"error":"bad steer request"}')
                 h = hub()
                 if self.path == "/api/operator/session":
-                    sess = h.create_operator_session(
-                        d.get("ttl_s", 43200))
-                    cookie = (f"orbital_operator={sess['token']}; "
-                              f"HttpOnly; SameSite=Strict; Path=/; "
-                              f"Max-Age={sess['max_age']}")
-                    if _env("ORBITAL_COOKIE_SECURE") == "1":
-                        cookie += "; Secure"
-                    return self.sendb(200, json.dumps(
-                        {"csrf": sess["csrf"],
-                         "expires_at": sess["expires_at"]}),
-                        headers=(("Set-Cookie", cookie),
-                                 ("Cache-Control", "no-store")))
-                if self.path == "/api/operator/logout":
+                    return self._session_response(200, h.create_operator_session(
+                        d.get("ttl_s", 43200)))
+                if self.path in _AUTH_LOGOUTS:
                     h.revoke_operator_session(self._cookie_token())
-                    return self.sendb(200, '{"ok":true}', headers=(
-                        ("Set-Cookie", "orbital_operator=; HttpOnly; "
-                         "SameSite=Strict; Path=/; Max-Age=0"),
-                        ("Cache-Control", "no-store")))
+                    return self.sendb(200, '{"ok":true}', headers=self._session_cookies())
                 if self.path == "/api/deep-link":
                     return self.sendb(201, json.dumps(h.create_deep_link(
                         OPERATOR_ID, d.get("session_id"),
