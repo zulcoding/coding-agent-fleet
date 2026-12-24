@@ -13,7 +13,7 @@ import orbital
 def node(**kw):
     base = {"node_id": "laptop", "label": "Laptop", "machine": "kiranitrore",
             "endpoint_type": "http-tailnet",
-            "probe": {"kind": "tcp", "host": "100.123.114.38", "port": 47822},
+            "probe": {"kind": "tcp", "host": "100.64.1.2", "port": 12345},
             "context_cap": 272000}
     base.update(kw)
     return base
@@ -30,7 +30,7 @@ class ParseNodesTest(unittest.TestCase):
     def test_valid_tailnet_tcp(self):
         nodes, err = orbital.parse_nodes(json.dumps([node()]))
         self.assertIsNone(err)
-        self.assertEqual(nodes[0]["probe"]["port"], 47822)
+        self.assertEqual(nodes[0]["probe"]["port"], 12345)
 
     def test_rejects_public_probe_host(self):
         bad = node(probe={"kind": "tcp", "host": "8.8.8.8", "port": 443})
@@ -43,8 +43,8 @@ class ParseNodesTest(unittest.TestCase):
         self.assertIsNone(orbital.parse_nodes(json.dumps([bad]))[0])
 
     def test_http_probe_loopback_only(self):
-        bad = node(probe={"kind": "http", "host": "100.123.114.38",
-                          "port": 47822, "path": "/health"})
+        bad = node(probe={"kind": "http", "host": "100.64.1.2",
+                          "port": 12345, "path": "/health"})
         self.assertIsNone(orbital.parse_nodes(json.dumps([bad]))[0])
         ok = node(probe={"kind": "http", "host": "127.0.0.1", "port": 3020,
                          "path": "/healthz"})
@@ -77,7 +77,7 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual((status, latency), ("unknown", None))
 
     def test_tcp_reachable_and_unreachable(self):
-        n = {"probe": {"kind": "tcp", "host": "100.64.0.1", "port": 47822}}
+        n = {"probe": {"kind": "tcp", "host": "100.64.0.1", "port": 12345}}
         status, latency = orbital._probe_node(
             n, connect=lambda h, p, t: None)
         self.assertEqual(status, "reachable")
@@ -122,8 +122,8 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(card["last_seen"], 10000)
         self.assertFalse(card["stale"])
         blob = json.dumps(d)
-        self.assertNotIn("100.123.114.38", blob)
-        self.assertNotIn("47822", blob)
+        self.assertNotIn("100.64.1.2", blob)
+        self.assertNotIn("12345", blob)
 
     def test_invalid_registry_fails_closed(self):
         with patch.object(orbital, "_env", return_value="[{bad"):
@@ -181,3 +181,85 @@ class SessionBindingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AstraRegressionTest(unittest.TestCase):
+    """Round-1 review (66): identity, allowlist, freshness, config."""
+
+    def test_link_local_and_unspecified_rejected(self):
+        for host in ("169.254.1.1", "0.0.0.0", "192.0.2.1", "224.0.0.1",
+                     "fe80::1", "::"):
+            bad = node(probe={"kind": "tcp", "host": host, "port": 1})
+            self.assertIsNone(orbital.parse_nodes(json.dumps([bad]))[0], host)
+        for host in ("10.0.0.5", "172.16.0.5", "192.168.1.5",
+                     "100.64.0.5", "127.0.0.1", "fd00::1"):
+            ok = node(probe={"kind": "tcp", "host": host, "port": 1})
+            self.assertIsNotNone(orbital.parse_nodes(json.dumps([ok]))[0], host)
+
+    def test_unhashable_kind_and_endpoint_fail_closed(self):
+        self.assertIsNone(orbital.parse_nodes(json.dumps(
+            [node(probe={"kind": ["tcp"]})]))[0])
+        self.assertIsNone(orbital.parse_nodes(json.dumps(
+            [node(endpoint_type={"x": 1})]))[0])
+
+    def test_quoted_env_json_accepted(self):
+        raw = "'" + json.dumps([node()]) + "'"
+        nodes, err = orbital.parse_nodes(raw)
+        self.assertIsNone(err)
+        self.assertEqual(nodes[0]["node_id"], "laptop")
+
+    def test_dedupe_cross_node_distinct_unaddressed_inherits(self):
+        clean = {"session_id": "s1", "action": "approve",
+                 "request_id": "r1", "action_hash": "a" * 64,
+                 "node_id": "laptop"}
+        prior = {"dedupe": orbital._acp_dedupe(clean), "node_id": "laptop"}
+        oracle = dict(clean, node_id="oracle")
+        self.assertFalse(orbital._dedupe_matches(prior, oracle))
+        self.assertTrue(orbital._dedupe_matches(prior, clean))
+        unaddressed = {k: v for k, v in clean.items() if k != "node_id"}
+        self.assertTrue(orbital._dedupe_matches(prior, unaddressed))
+        legacy = {"dedupe": orbital._acp_dedupe(clean, legacy=True)}
+        self.assertTrue(orbital._dedupe_matches(legacy, unaddressed))
+        self.assertFalse(orbital._dedupe_matches(legacy, clean))
+
+    def test_fingerprint_legacy_and_retry_inheritance(self):
+        clean = {"session_id": "s1", "action": "steer", "text": "hi",
+                 "node_id": "laptop"}
+        rec = {"fingerprint": orbital._acp_fingerprint(clean),
+               "node_id": "laptop"}
+        unaddressed = {k: v for k, v in clean.items() if k != "node_id"}
+        self.assertTrue(orbital._fp_matches(rec, unaddressed))
+        self.assertFalse(orbital._fp_matches(
+            rec, dict(clean, node_id="oracle")))
+        legacy_clean = dict(unaddressed)
+        legacy_rec = {"fingerprint": orbital._acp_fingerprint(legacy_clean)}
+        self.assertTrue(orbital._fp_matches(legacy_rec, legacy_clean))
+
+    def test_probe_reconfigure_invalidates_cache(self):
+        orbital._nodes_cache.update({"at": 0, "value": None,
+                                     "last_seen": {}, "key": None})
+        tcp = json.dumps([node()])
+        none = json.dumps([node(probe={"kind": "none"})])
+        with patch.object(orbital, "_env", return_value=tcp), \
+                patch.object(orbital, "_probe_node",
+                             return_value=("reachable", 1.0)):
+            d = orbital.nodes_projection(now=20000, sessions=[])
+        self.assertEqual(d["nodes"][0]["status"], "reachable")
+        with patch.object(orbital, "_env", return_value=none):
+            d = orbital.nodes_projection(now=20005, sessions=[])
+        self.assertEqual(d["nodes"][0]["probe_kind"], "none")
+        self.assertEqual(d["nodes"][0]["status"], "unknown")
+
+    def test_stale_snapshot_marks_sessions_stale(self):
+        orbital._nodes_cache.update({"at": 0, "value": None,
+                                     "last_seen": {}, "key": None})
+        sessions = [{"id": "s1", "label": "Sol", "state": "running",
+                     "adapter": "pi", "node_id": "laptop"}]
+        with patch.object(orbital, "_env",
+                          return_value=json.dumps([node()])), \
+                patch.object(orbital, "acp_projection", return_value={
+                    "sessions": sessions, "as_of": 20000 - 3600}):
+            d = orbital.nodes_projection(
+                now=20000, probe_fn=lambda n: ("reachable", 1.0))
+        self.assertTrue(d["nodes"][0]["sessions_stale"])
+        self.assertEqual(d["nodes"][0]["sessions_as_of"], 20000 - 3600)

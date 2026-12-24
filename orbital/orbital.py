@@ -810,8 +810,11 @@ def _private_host(host):
         ip = ipaddress.ip_address(host)
     except Exception:
         return False
-    return bool(ip.is_loopback or ip.is_private or
-                ip in ipaddress.ip_network("100.64.0.0/10"))
+    # Explicit allowlist only: ip.is_private also admits link-local,
+    # unspecified and documentation ranges, which are not node targets.
+    return any(ip in ipaddress.ip_network(net) for net in (
+        "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "100.64.0.0/10", "::1/128", "fc00::/7"))
 
 def _clean_probe(p):
     if not isinstance(p, dict) or set(p) - _PROBE_KEYS:
@@ -819,7 +822,7 @@ def _clean_probe(p):
     if any(_SECRET_KEY_RE.search(k) for k in p):
         return None
     kind = p.get("kind", "none")
-    if kind not in NODE_PROBE_KINDS:
+    if not isinstance(kind, str) or kind not in NODE_PROBE_KINDS:
         return None
     if kind == "none":
         return {"kind": "none"} if set(p) <= {"kind"} else None
@@ -848,6 +851,9 @@ def parse_nodes(raw):
     no partial trust) rather than silently dropping a bound node."""
     if not raw:
         return [dict(n, probe=dict(n["probe"])) for n in DEFAULT_NODES], None
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        raw = raw[1:-1]  # orbital.env reader preserves shell-style quotes
     try:
         data = json.loads(raw)
     except Exception:
@@ -868,7 +874,8 @@ def parse_nodes(raw):
             return None, "bad node label"
         if not _s(n.get("machine"), 80) or not n["machine"]:
             return None, "bad node machine"
-        if n.get("endpoint_type") not in NODE_ENDPOINTS:
+        if not isinstance(n.get("endpoint_type"), str) \
+                or n["endpoint_type"] not in NODE_ENDPOINTS:
             return None, "bad endpoint_type"
         cap = n.get("context_cap", NODE_CONTEXT_CAP_MAX)
         if type(cap) is not int or not 1000 <= cap <= NODE_CONTEXT_CAP_MAX:
@@ -927,14 +934,21 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
     if err:
         return {"nodes": [], "error": err, "executor": EXECUTOR_STATE,
                 "unbound_sessions": 0, "as_of": now}
+    sessions_as_of = None
     if sessions is None:
-        sessions = acp_projection(now=now).get("sessions", [])
+        proj = acp_projection(now=now)
+        sessions = proj.get("sessions", [])
+        sessions_as_of = proj.get("as_of")
     with _nodes_lock:
         cache = _nodes_cache
+        # Cache identity includes the probe target: reconfiguring a
+        # node (e.g. tcp -> none) must not serve the old status.
+        cache_key = [(n["node_id"], n["probe"]["kind"],
+                      n["probe"].get("host"), n["probe"].get("port"))
+                     for n in nodes]
         fresh = (probe_fn is None and cache["value"] is not None
                  and now - cache["at"] < 30
-                 and [n["node_id"] for n in cache["value"]] ==
-                     [n["node_id"] for n in nodes])
+                 and cache.get("key") == cache_key)
         probed = cache["value"] if fresh else None
         if probed is None:
             probed = []
@@ -946,7 +960,7 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
                 probed.append({"node_id": n["node_id"], "status": status,
                                "latency_ms": latency, "checked_at": now})
             if probe_fn is None:
-                cache["at"], cache["value"] = now, probed
+                cache["at"], cache["value"], cache["key"] = now, probed, cache_key
         last_seen = dict(cache["last_seen"])
     by_id = {p["node_id"]: p for p in probed}
     bound = {}
@@ -972,6 +986,12 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
             "last_seen": seen,
             "stale": seen is None or now - seen > 300,
             "sessions": bound.get(n["node_id"], []),
+            # Session rows inherit snapshot age; a reachable probe must
+            # not dress an hour-old snapshot up as live sessions.
+            "sessions_as_of": sessions_as_of,
+            "sessions_stale": bool(bound.get(n["node_id"])) and (
+                sessions_as_of is None
+                or now - sessions_as_of > FEED_MAX_AGE),
         })
     return {"nodes": out, "error": None, "executor": EXECUTOR_STATE,
             "unbound_sessions": unbound, "as_of": now}
@@ -1046,14 +1066,28 @@ def _acp_ops_save(ops):
             and id(r) not in keep_ids] + keep
     atomic_write(ACP_ACTIONS, keep)
 def _acp_fingerprint(clean):
+    # node_id omitted when unbound so pre-registry stored fingerprints
+    # still match; a bound node is part of the operation identity.
+    ident = {"session_id": clean["session_id"], "action": clean["action"]}
+    if clean.get("node_id"):
+        ident["node_id"] = clean["node_id"]
     return hashlib.sha256(json.dumps(
-        {"session_id": clean["session_id"], "action": clean["action"],
-         "node_id": clean.get("node_id"),
+        {**ident,
          "request_id": clean.get("request_id"),
          "action_hash": clean.get("action_hash"),
          "text_hash": hashlib.sha256(clean["text"].encode()).hexdigest()
                       if clean.get("text") else None},
         sort_keys=True).encode()).hexdigest()
+def _fp_matches(rec, clean):
+    """Stored fingerprint vs retry. A retry that omits node_id (old UI)
+    inherits the stored record's bound node; an explicit different
+    node never matches (cross-node identity stays distinct)."""
+    if rec.get("fingerprint") == _acp_fingerprint(clean):
+        return True
+    if not clean.get("node_id") and rec.get("node_id"):
+        return rec.get("fingerprint") == _acp_fingerprint(
+            {**clean, "node_id": rec["node_id"]})
+    return False
 def _acp_resp(rec, deduped=False, requested=None):
     # requested_operation_id correlates a dedupe-alias receipt (stored
     # op A) back to the caller's requested op B so the UI can clear B's
@@ -1154,10 +1188,27 @@ def validate_acp_action_shape(d):
                     "action_hash": d["action_hash"],
                     "expires_at": d["expires_at"]})
     return out, None
-def _acp_dedupe(clean):
+def _acp_dedupe(clean, legacy=False):
+    ident = {k: clean[k] for k in ("session_id", "request_id", "action_hash")}
+    if not legacy and clean.get("node_id"):
+        ident["node_id"] = clean["node_id"]
     return hashlib.sha256(json.dumps(
-        {k: clean[k] for k in ("session_id", "request_id", "action_hash")},
-        sort_keys=True).encode()).hexdigest()
+        ident, sort_keys=True).encode()).hexdigest()
+def _dedupe_matches(prior, clean):
+    if prior.get("dedupe") == _acp_dedupe(clean):
+        # New-format records: node is inside the hash. A stored record
+        # that explicitly carries a different node never matches.
+        return prior.get("node_id") in (None, clean.get("node_id")) \
+            or "node_id" not in prior
+    if not clean.get("node_id") and prior.get("node_id"):
+        # Unaddressed retry inherits the stored binding (old UI).
+        return prior.get("dedupe") == _acp_dedupe(
+            {**clean, "node_id": prior["node_id"]})
+    # Pre-registry record (no node field): only an unaddressed retry
+    # may reconcile it; a node-addressed action is a distinct identity
+    # and must revalidate against the live permission instead.
+    return ("node_id" not in prior and not clean.get("node_id")
+            and prior.get("dedupe") == _acp_dedupe(clean, legacy=True))
 def acp_reconcile(clean, operation_id, status_fn=None, now=None):
     """Read-only status/reconciliation for a STORED operation, split from
     new dispatch: never consults the current projection, so an accepted
@@ -1176,12 +1227,11 @@ def acp_reconcile(clean, operation_id, status_fn=None, now=None):
     except Exception:
         return 500, {"error": "audit store unreadable; action not sent"}
     rec = next((r for r in ops if r.get("operation_id") == operation_id), None)
-    if rec is not None and rec.get("fingerprint") != _acp_fingerprint(clean):
+    if rec is not None and not _fp_matches(rec, clean):
         return 409, {"error": "operation_id already used for a different action"}
     if rec is None and clean["action"] in ("approve", "deny"):
-        dedupe = _acp_dedupe(clean)
         for prior in ops:
-            if prior.get("dedupe") == dedupe and \
+            if _dedupe_matches(prior, clean) and \
                prior.get("state") in ("pending", "unknown", "confirmed"):
                 if prior.get("action") != clean["action"]:
                     return 409, {"error": "permission already decided differently"}
@@ -1227,14 +1277,12 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None,
         return 500, {"error": "audit store unreadable; action not sent"}
     fp = _acp_fingerprint(clean)
     rec = next((r for r in ops if r.get("operation_id") == operation_id), None)
-    if rec is not None and rec.get("fingerprint") != fp:
+    if rec is not None and not _fp_matches(rec, clean):
         return 409, {"error": "operation_id already used for a different action"}
     if rec is None and clean["action"] in ("approve", "deny"):
-        dedupe = hashlib.sha256(json.dumps(
-            {k: clean[k] for k in ("session_id", "request_id", "action_hash")},
-            sort_keys=True).encode()).hexdigest()
+        dedupe = _acp_dedupe(clean)
         for prior in ops:
-            if prior.get("dedupe") == dedupe and \
+            if _dedupe_matches(prior, clean) and \
                prior.get("state") in ("pending", "unknown", "confirmed"):
                 if prior.get("action") != clean["action"]:
                     return 409, {"error": "permission already decided differently"}
@@ -1268,6 +1316,7 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None,
                "dedupe": dedupe, "state": "pending", "attempts": 0,
                "ts": now, "updated_at": now, "operator": OPERATOR_ID,
                "session_id": clean["session_id"], "action": clean["action"],
+               "node_id": clean.get("node_id"),
                "request_id": clean.get("request_id"),
                "action_hash": clean.get("action_hash"),
                "expires_at": clean.get("expires_at")}  # no steer text stored
@@ -1372,7 +1421,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 .prio.p0{color:var(--fail);border-color:var(--fail)}.prio.p1{color:var(--pend);border-color:var(--pend)}
 .job small{color:var(--mut);display:block;font-size:12px;overflow-wrap:anywhere;margin-top:3px}
 .qcols{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:12px;align-items:start}
-.nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px}.nodecard{border:1px solid var(--line,#333);border-radius:12px;padding:12px;min-width:0}.nodecard h3{margin:0 0 4px;font-size:15px;overflow-wrap:anywhere}.acpgrid{display:grid;grid-template-columns:clamp(220px,24vw,320px) minmax(0,1fr);gap:12px;align-items:start}
+.nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px}.nodecard{border:1px solid var(--line,#333);border-radius:12px;padding:12px;min-width:0}.nodecard h3{margin:0 0 4px;font-size:15px;overflow-wrap:anywhere}.nodecard div{overflow-wrap:anywhere}.acpgrid{display:grid;grid-template-columns:clamp(220px,24vw,320px) minmax(0,1fr);gap:12px;align-items:start}
 .acprail{display:flex;flex-direction:column;gap:6px;max-height:520px;overflow:auto}
 .acpsess{text-align:left;width:100%}.acpsess.sel{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
 .acpsess small{display:block;color:var(--mut);font-size:12px}
@@ -1689,7 +1738,7 @@ acpCache={state:'OFFLINE',backend_configured:false,sessions:[]};renderAcp();$('a
 async function acpAction(extra){const s=acpSess();if(!s||(extra.action==='steer'&&!extra.text.trim()))return;
 const tok=$('acpSendToken').value.trim();
 if(!tok){acpSetFeedback(acpBeginFeedback(),'× ACP send token terpisah wajib diisi — operator token saja tidak cukup.');return}
-const body={session_id:s.id,...extra};
+const body={session_id:s.id,...(s.node_id?{node_id:s.node_id}:{}),...extra};
 // One durable operation_id per intent: a retry after pending/unknown
 // reuses the SAME identity so the server reconciles instead of re-sending.
 const pendKey=JSON.stringify(body);
@@ -1725,7 +1774,7 @@ $('acpCancel').onclick=()=>acpAction({action:'cancel'});
 $('floatMailbox').onclick=()=>$('mailboxPanel').scrollIntoView({behavior:'smooth',block:'start'});
 async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
 $('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');
-$('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
+$('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+(n.sessions_stale?' · sesi STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
 catch(e){$('nodesState').textContent='offline';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
 async function load(){let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
