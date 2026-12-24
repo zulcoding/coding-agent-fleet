@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
+from http.cookies import SimpleCookie
 import json
 from pathlib import Path
 import secrets
@@ -182,6 +183,49 @@ class UserPassHttpTest(unittest.TestCase):
     def assert_no_store(self, headers):
         self.assertEqual(headers.get_all("Cache-Control"), ["no-store"])
 
+    def assert_session_cookies(self, headers, csrf, max_age=43200, secure=False):
+        cookies = SimpleCookie()
+        fields = headers.get_all("Set-Cookie", [])
+        self.assertEqual(len(fields), 2)
+        for field in fields:
+            cookies.load(field)
+        self.assertEqual(set(cookies), {"orbital_operator", "orbital_csrf"})
+        operator, csrf_cookie = cookies["orbital_operator"], cookies["orbital_csrf"]
+        self.assertEqual(bool(operator.value), max_age > 0)
+        self.assertTrue(csrf_cookie.value == csrf)
+        self.assertTrue(operator["httponly"])
+        self.assertFalse(csrf_cookie["httponly"])
+        for cookie in cookies.values():
+            self.assertEqual(cookie["samesite"], "Strict")
+            self.assertEqual(cookie["path"], "/")
+            self.assertEqual(cookie["max-age"], str(max_age))
+            self.assertEqual(bool(cookie["secure"]), secure)
+        return operator.value, csrf_cookie.value
+
+    def test_get_routes_with_queries(self):
+        status, headers, raw = self.req("GET", "/?breakglass=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn(b'id="opToken"', raw)
+        status, _, raw = self.req("GET", "/healthz?x=1")
+        self.assertEqual((status, json.loads(raw)), (200, {"ok": True, "executor": "OFF"}))
+        for path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
+            self.assertEqual(self.req("GET", path + "?x=1")[0], 401, path)
+            self.assertEqual(self.req("GET", path + "?x=1", headers={
+                "X-Orbital-Operator": self.operator_token})[0], 200, path)
+        for installed in (False, True):
+            if installed:
+                self.assertEqual(self.setup_user()[0], 201)
+            for path in ("/install", "/setup", "/login", "/api/auth/state"):
+                with self.subTest(path=path, installed=installed):
+                    bare_status, bare_headers, bare_raw = self.req("GET", path)
+                    status, headers, raw = self.req("GET", path + "?x=1")
+                    self.assertEqual((status, headers["Location"], raw),
+                                     (bare_status, bare_headers["Location"], bare_raw))
+                    self.assert_no_store(headers)
+                    if path == "/api/auth/state":
+                        self.assertEqual(json.loads(raw), {"installed": installed})
+
     def test_setup_once_and_pages_redirect(self):
         for path in ("/install", "/setup"):
             status, headers, raw = self.req("GET", path)
@@ -199,8 +243,10 @@ class UserPassHttpTest(unittest.TestCase):
         status, headers, raw = self.setup_user()
         self.assertEqual(status, 201)
         self.assert_no_store(headers)
-        self.assertEqual(set(json.loads(raw)), {"csrf", "expires_at", "username"})
-        self.assertEqual(json.loads(raw)["username"], self.body["username"])
+        payload = json.loads(raw)
+        self.assertEqual(set(payload), {"csrf", "expires_at", "username"})
+        self.assertEqual(payload["username"], self.body["username"])
+        self.assert_session_cookies(headers, payload["csrf"])
         status, headers, _ = self.setup_user()
         self.assertEqual(status, 409)
         self.assert_no_store(headers)
@@ -256,20 +302,25 @@ class UserPassHttpTest(unittest.TestCase):
         status, headers, raw = self.login()
         self.assertEqual(status, 200)
         self.assert_no_store(headers)
-        cookie = headers["Set-Cookie"]
-        for attr in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=43200"):
-            self.assertIn(attr, cookie)
-        self.assertNotIn("Secure", cookie)
-        pair = cookie.split(";", 1)[0]
-        token = pair.partition("=")[2]
+        token, csrf = self.assert_session_cookies(headers, json.loads(raw)["csrf"])
         self.assertEqual(self.store.validate_operator_session(token)["username"], self.body["username"])
-        cookie_header = {"Cookie": pair}
-        auth = dict(cookie_header, **{"X-Orbital-CSRF": json.loads(raw)["csrf"]})
+        # Model a new tab: both cookies are shared, but no sessionStorage.
+        cookie_header = {"Cookie": f"orbital_operator={token}; orbital_csrf={csrf}"}
+        auth = dict(cookie_header, **{"X-Orbital-CSRF": csrf})
         self.assertEqual(self.req("GET", "/api/status", headers=cookie_header)[0], 200)
         steer = {"session_id": "sess1", "node_id": "node1", "text": "test steer"}
         key = {"Idempotency-Key": "userpass-steer"}
         self.assertEqual(self.req("POST", "/api/steer", steer, cookie_header | key)[0], 401)
+        wrong_csrf = secrets.token_urlsafe(32)
+        self.assertEqual(self.req("POST", "/api/steer", steer, {
+            "Cookie": f"orbital_operator={token}; orbital_csrf={wrong_csrf}",
+            "X-Orbital-CSRF": wrong_csrf, **key})[0], 401)
         self.assertEqual(self.req("POST", "/api/steer", steer, auth | key)[0], 201)
+        status, _, raw = self.req("GET", "/api/steer?session_id=other", headers=cookie_header)
+        self.assertEqual((status, json.loads(raw)), (200, {"steers": []}))
+        status, _, raw = self.req("GET", "/api/steer?session_id=sess1", headers=cookie_header)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(raw)["steers"]), 1)
         for path in ("/api/decision", "/api/mailbox/compose", "/api/acp/action",
                      "/api/acp/reconcile", "/api/hub/command", "/api/hub/lease"):
             self.assertEqual(self.req("POST", path, {}, auth)[0], 401, path)
@@ -277,7 +328,7 @@ class UserPassHttpTest(unittest.TestCase):
         status, headers, _ = self.req("POST", "/api/auth/logout", {}, auth)
         self.assertEqual(status, 200)
         self.assert_no_store(headers)
-        self.assertEqual(headers["Set-Cookie"], "orbital_operator=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+        self.assert_session_cookies(headers, "", max_age=0)
         self.assertIsNone(self.store.validate_operator_session(token))
         self.assertEqual(self.req("GET", "/api/status", headers=cookie_header)[0], 401)
 
@@ -346,17 +397,19 @@ class UserPassHttpTest(unittest.TestCase):
     def test_secure_cookie_on_all_paths(self):
         forwarded = {"X-Forwarded-Proto": "https"}
         operator = {"X-Orbital-Operator": self.operator_token}
-        status, headers, _ = self.req("POST", "/api/auth/setup",
-                                      dict(self.body, bootstrap_secret=self.bootstrap), forwarded)
+        status, headers, raw = self.req("POST", "/api/auth/setup",
+                                        dict(self.body, bootstrap_secret=self.bootstrap), forwarded)
         self.assertEqual(status, 201)
-        self.assertIn("; Secure", headers["Set-Cookie"])
-        for path, body in (("/api/operator/session", {}), ("/api/auth/login", self.body),
-                           ("/api/operator/logout", {}), ("/api/auth/logout", {})):
+        self.assert_session_cookies(headers, json.loads(raw)["csrf"], secure=True)
+        for path, body, max_age in (("/api/operator/session", {"ttl_s": 120}, 120),
+                                    ("/api/auth/login", self.body, 43200),
+                                    ("/api/operator/logout", {}, 0), ("/api/auth/logout", {}, 0)):
             for env_on in (False, True):
                 self.config["ORBITAL_COOKIE_SECURE"] = "1" if env_on else ""
-                status, headers, _ = self.req("POST", path, body, operator | ({} if env_on else forwarded))
+                status, headers, raw = self.req("POST", path, body, operator | ({} if env_on else forwarded))
                 self.assertEqual(status, 200)
-                self.assertIn("; Secure", headers["Set-Cookie"])
+                csrf = json.loads(raw)["csrf"] if max_age else ""
+                self.assert_session_cookies(headers, csrf, max_age, secure=True)
                 self.assert_no_store(headers)
 
 

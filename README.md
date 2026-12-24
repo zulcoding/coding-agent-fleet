@@ -68,9 +68,11 @@ failures per peer IP or ten login failures per peer IP and username. Behind a
 proxy, clients may share its peer IP for these limits. These limits do not
 block the header-token break-glass path.
 
-The 12-hour cookie is HttpOnly and SameSite=Strict. It authorizes reads and,
-with the CSRF header, the existing steer, deep-link, and logout writes. It
-**does not** authorize decision, mailbox compose, ACP, or hub writes: these
+The 12-hour session cookie is HttpOnly and SameSite=Strict. The console reads
+its companion `orbital_csrf` cookie to send the CSRF header across tabs. The
+session authorizes reads and, with that header, the existing steer, deep-link,
+and logout writes. It **does not** authorize decision, mailbox compose, ACP,
+or hub writes: these
 still require `X-Orbital-Operator` and any separate send permission already
 required. The console's operator-token input still works; use
 `/?breakglass=1` to reach it before installation.

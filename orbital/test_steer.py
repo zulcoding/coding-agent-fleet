@@ -268,9 +268,9 @@ class SteerHttpTest(unittest.TestCase):
         opener = urllib.request.build_opener(NoRedirect)
         try:
             with opener.open(r, timeout=5) as resp:
-                return resp.status, dict(resp.headers), resp.read()
+                return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as e:
-            return e.code, dict(e.headers), e.read()
+            return e.code, e.headers, e.read()
 
     OP = {"X-Orbital-Operator": "op-test",
           "Content-Type": "application/json"}
@@ -309,7 +309,8 @@ class SteerHttpTest(unittest.TestCase):
         code, headers, raw = self.req("POST", "/api/operator/session",
                                       {}, self.OP)
         self.assertEqual(code, 200, raw)
-        cookie = headers["Set-Cookie"]
+        cookie = next(c for c in headers.get_all("Set-Cookie")
+                      if c.startswith("orbital_operator="))
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         token = cookie.split(";")[0].split("=", 1)[1]
@@ -347,10 +348,11 @@ class SteerHttpTest(unittest.TestCase):
         url = json.loads(raw)["url"]
         code, _, _ = self.req("GET", url)  # opaque id is not auth
         self.assertEqual(code, 401)
-        code, headers, _ = self.req("GET", url, headers=self.OP)
-        self.assertEqual(code, 302)
-        self.assertEqual(headers["Location"], "/#session=sess9")
-        self.assertEqual(headers["Cache-Control"], "no-store")
+        for target in (url, url + "?x=1"):
+            code, headers, _ = self.req("GET", target, headers=self.OP)
+            self.assertEqual(code, 302)
+            self.assertEqual(headers["Location"], "/#session=sess9")
+            self.assertEqual(headers["Cache-Control"], "no-store")
         code, _, _ = self.req("GET", "/s/" + "x" * 32, headers=self.OP)
         self.assertEqual(code, 404)
 
@@ -371,7 +373,9 @@ class SteerHttpTest(unittest.TestCase):
     def test_cookie_read_projections_but_not_writes(self):
         code, headers, raw = self.req("POST", "/api/operator/session",
                                       {}, self.OP)
-        token = headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        cookie = next(c for c in headers.get_all("Set-Cookie")
+                      if c.startswith("orbital_operator="))
+        token = cookie.split(";")[0].split("=", 1)[1]
         csrf = json.loads(raw)["csrf"]
         ck = {"Cookie": f"orbital_operator={token}"}
         for path in ("/api/acp", "/api/status", "/api/feed"):

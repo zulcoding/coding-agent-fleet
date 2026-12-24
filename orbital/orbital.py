@@ -6,7 +6,7 @@ decision, mailbox/ACP and hub writes require the operator header token.
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
 import collections, hashlib, hmac, json, os, re, threading, time, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, urlsplit, parse_qs, quote
+from urllib.parse import urlsplit, parse_qs, quote
 PORT = int(os.environ.get("ORBITAL_PORT", "3020"))
 START = time.time()
 EVENTS = collections.deque(maxlen=50)
@@ -1237,7 +1237,8 @@ const approvalKey=a=>a?[a.repo,a.pr,a.branch,a.sha,a.action,a.additions,a.deleti
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
 const authFetch=(u,o={})=>{
 const headers=new Headers(o.headers);headers.set('X-Orbital-Operator',opTok());
-const csrf=sessionStorage.getItem('orbitalCsrf');if(csrf)headers.set('X-Orbital-CSRF',csrf);
+const csrf=document.cookie.match(/(?:^|;\s*)orbital_csrf=([^;]+)/)?.[1]||sessionStorage.getItem('orbitalCsrf');
+if(csrf)headers.set('X-Orbital-CSRF',csrf);
 return fetch(u,{...o,headers})};
 const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const stHtml=s=>`<span class="st ${esc(s)}">${icon[s]||esc(s)}</span>`;
@@ -1618,7 +1619,11 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", len(b))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        if self.path in _AUTH_PATHS:
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            path = ""
+        if path in _AUTH_PATHS:
             self.send_header("Cache-Control", "no-store")
         for k, v in headers:
             self.send_header(k, v)
@@ -1652,19 +1657,21 @@ class H(BaseHTTPRequestHandler):
             return h.verify_operator_csrf(
                 token, self.headers.get("X-Orbital-CSRF") or "")
         return h.validate_operator_session(token) is not None
-    def _session_cookie(self, token="", max_age=0):
-        cookie = (f"orbital_operator={token}; HttpOnly; SameSite=Strict; "
-                  f"Path=/; Max-Age={max_age}")
+    def _session_cookies(self, token="", csrf="", max_age=0):
+        attrs = f"SameSite=Strict; Path=/; Max-Age={max_age}"
         if _env("ORBITAL_COOKIE_SECURE") == "1" or (
                 self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"):
-            cookie += "; Secure"
-        return cookie
+            attrs += "; Secure"
+        # Tabs can read the CSRF value, but the server still verifies the
+        # explicit header against the session's stored hash, not this cookie.
+        return (("Set-Cookie", f"orbital_operator={token}; HttpOnly; {attrs}"),
+                ("Set-Cookie", f"orbital_csrf={csrf}; {attrs}"))
     def _session_response(self, code, sess, username=None):
         body = {"csrf": sess["csrf"], "expires_at": sess["expires_at"]}
         if username is not None:
             body["username"] = username
-        return self.sendb(code, json.dumps(body), headers=(
-            ("Set-Cookie", self._session_cookie(sess["token"], sess["max_age"])),))
+        return self.sendb(code, json.dumps(body), headers=self._session_cookies(
+            sess["token"], sess["csrf"], sess["max_age"]))
     def _auth_origin_ok(self):
         origins = self.headers.get_all("Origin", [])
         if not origins:
@@ -1752,21 +1759,26 @@ class H(BaseHTTPRequestHandler):
                 limit.release(key, slot)
             _auth_kdf_slots.release()
     def do_GET(self):
-        if self.path == "/healthz":
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError:
+            return self.sendb(400, '{"error":"bad request target"}')
+        path = parsed.path
+        if path == "/healthz":
             self.sendb(200, json.dumps({"ok": True, "executor": EXECUTOR_STATE}))
-        elif self.path == "/":
+        elif path == "/":
             self.sendb(200, HTML, "text/html; charset=utf-8")
-        elif self.path == "/api/auth/state":
+        elif path == "/api/auth/state":
             self.sendb(200, json.dumps({"installed": hub().has_operator_user()}))
-        elif self.path in ("/install", "/setup", "/login"):
-            setup = self.path != "/login"
+        elif path in ("/install", "/setup", "/login"):
+            setup = path != "/login"
             installed = hub().has_operator_user()
             if setup == installed:
                 return self.sendb(302, b"", headers=(
                     ("Location", "/login" if setup else "/install"),))
             enabled = not setup or bool(_env("ORBITAL_BOOTSTRAP_SECRET"))
             self.sendb(200, _auth_page(setup, enabled), "text/html; charset=utf-8")
-        elif self.path == "/api/hub/reconciliations":
+        elif path == "/api/hub/reconciliations":
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
@@ -1777,33 +1789,30 @@ class H(BaseHTTPRequestHandler):
                     {"reconciliations": hub().reconciliations()}))
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
-        elif self.path.startswith("/api/hub/node/"):
+        elif path.startswith("/api/hub/node/"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             if not EXECUTOR_ON:
                 return self.sendb(503, '{"error":"executor OFF"}')
             from hub import HubError
             try:
-                self.sendb(200, json.dumps(hub().node_state(self.path.rsplit("/",1)[1])))
+                self.sendb(200, json.dumps(hub().node_state(path.rsplit("/", 1)[1])))
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
-        elif self.path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
+        elif path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
-            self.sendb(200, json.dumps(status() if self.path.endswith("status") else feed() if self.path.endswith("feed") else queue_projection() if self.path.endswith("queue") else acp_projection() if self.path.endswith("acp") else mailbox_projection()))
-        elif urlparse(self.path).path == "/api/steer" or \
-                urlparse(self.path).path.startswith("/api/steer/") or \
-                urlparse(self.path).path.startswith("/s/"):
+            self.sendb(200, json.dumps(status() if path.endswith("status") else feed() if path.endswith("feed") else queue_projection() if path.endswith("queue") else acp_projection() if path.endswith("acp") else mailbox_projection()))
+        elif path == "/api/steer" or path.startswith(("/api/steer/", "/s/")):
             # Durable inbox reads + opaque deep link: operator auth
             # (header or cookie), id in URL is a locator, never auth.
             if not self._steer_auth():
                 return self.sendb(401, '{"error":"operator auth required"}',
                                   headers=(("Cache-Control", "no-store"),))
             from hub import HubError
-            parsed = urlparse(self.path)
             try:
-                if parsed.path.startswith("/s/"):
-                    sid = hub().resolve_deep_link(parsed.path[3:])
+                if path.startswith("/s/"):
+                    sid = hub().resolve_deep_link(path[3:])
                     if sid is None:
                         return self.sendb(
                             404, '{"error":"unknown deep link"}',
@@ -1812,13 +1821,13 @@ class H(BaseHTTPRequestHandler):
                         302, b"", headers=(
                             ("Location", "/#session=" + quote(sid)),
                             ("Cache-Control", "no-store")))
-                if parsed.path == "/api/steer":
+                if path == "/api/steer":
                     q = parse_qs(parsed.query)
                     return self.sendb(200, json.dumps({"steers": hub().list_steers(
                         session_id=(q.get("session_id") or [None])[0],
                         node_id=(q.get("node_id") or [None])[0])}))
                 return self.sendb(200, json.dumps(
-                    hub().get_steer(parsed.path.rsplit("/", 1)[1])))
+                    hub().get_steer(path.rsplit("/", 1)[1])))
             except HubError as e:
                 return self.sendb(e.code, json.dumps({"error": e.msg}))
         else:
@@ -1938,8 +1947,7 @@ class H(BaseHTTPRequestHandler):
                         d.get("ttl_s", 43200)))
                 if self.path in _AUTH_LOGOUTS:
                     h.revoke_operator_session(self._cookie_token())
-                    return self.sendb(200, '{"ok":true}', headers=(
-                        ("Set-Cookie", self._session_cookie()),))
+                    return self.sendb(200, '{"ok":true}', headers=self._session_cookies())
                 if self.path == "/api/deep-link":
                     return self.sendb(201, json.dumps(h.create_deep_link(
                         OPERATOR_ID, d.get("session_id"),
