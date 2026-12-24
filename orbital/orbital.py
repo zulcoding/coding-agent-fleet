@@ -1534,7 +1534,7 @@ $('logout').onclick=async()=>{
 const b=$('logout');b.disabled=true;
 try{const r=await authFetch('/api/auth/logout',{method:'POST',body:'{}'});
 if(!r.ok)throw new Error('HTTP '+r.status);
-for(const key of ['orbitalCsrf','orbitalOp','orbitalAcpSend'])sessionStorage.removeItem(key);
+for(const key of ['orbitalCsrf','orbitalOp','orbitalAcpSend','orbitalSend'])sessionStorage.removeItem(key);
 location.assign('/login')}
 catch(e){const note=$('refreshErr');note.style.display='';note.textContent='× Logout gagal ('+e.message+')';b.disabled=false}};
 async function initAuth(){
@@ -1708,7 +1708,7 @@ class H(BaseHTTPRequestHandler):
         finally:
             self.connection.settimeout(self.timeout)
     def _auth_submit(self, raw, bootstrap):
-        from hub import HubError, OPERATOR_USERNAME_RE
+        from hub import HubError
         try:
             d = json.loads(raw)
         except (ValueError, RecursionError):
@@ -1718,21 +1718,24 @@ class H(BaseHTTPRequestHandler):
         ip = self.client_address[0]  # Socket peer, not a client-supplied IP header.
         username, password = d.get("username"), d.get("password")
         setup = self.path == "/api/auth/setup"
-        if setup:
-            limit, key = _setup_limit, ip
-        else:
-            valid_name = isinstance(username, str) and OPERATOR_USERNAME_RE.fullmatch(username)
-            limit, key = _login_limit, (ip, username if valid_name else "")
+        limit, key = _setup_limit, ip
         if not _auth_kdf_slots.acquire(blocking=False):
             return self.sendb(429, '{"error":"too many attempts"}')
         slot = None
         failed = False
         try:
+            if not setup:
+                h = hub()
+                installed = h.operator_username()
+                # Only the installed account gets a named bucket; guesses
+                # share one bucket per peer regardless of username syntax.
+                login_username = installed if username == installed else None
+                limit, key = _login_limit, (ip, login_username)
             slot = limit.reserve(key)
             if slot is None:
                 return self.sendb(429, '{"error":"too many attempts"}')
-            h = hub()
             if setup:
+                h = hub()
                 given = d.get("bootstrap_secret")
                 try:
                     secret_ok = isinstance(given, str) and hmac.compare_digest(
@@ -1749,7 +1752,7 @@ class H(BaseHTTPRequestHandler):
                 except HubError as e:
                     failed = e.code == 400
                     return self.sendb(e.code, json.dumps({"error": e.msg}))
-            elif not h.verify_operator_password(username, password):
+            elif not h.verify_operator_password(login_username, password):
                 failed = True
                 return self.sendb(401, _LOGIN_FAILED)
             sess = h.create_operator_session(username=username)

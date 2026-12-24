@@ -4,9 +4,9 @@ Executor OFF / zero outbound: the adapter raises if ever called, so
 any steer path reaching it fails the test. Fake clock via Hub(now=).
 """
 import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unittest.mock import patch
 
-os.environ.setdefault("ORBITAL_OPERATOR_TOKEN", "op-test")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hub as hubmod
 import orbital
 
@@ -241,20 +241,28 @@ class SteerHubTest(unittest.TestCase):
 class SteerHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
-        cls.old = (orbital.BASE, orbital._hub, orbital.EXECUTOR_ON)
-        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.tmp, None, False
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        patcher = patch.multiple(orbital, BASE=tmp.name, _hub=None,
+                                 EXECUTOR_ON=False, OPERATOR_TOKEN=cls.OP["X-Orbital-Operator"])
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+        cls.addClassCleanup(cls.close_hub)
         from http.server import ThreadingHTTPServer
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), orbital.H)
+        cls.srv.daemon_threads = False  # join workers before restoring globals
+        cls.addClassCleanup(cls.srv.server_close)
         cls.port = cls.srv.server_address[1]
         cls.thread = threading.Thread(target=cls.srv.serve_forever,
-                                      daemon=True)
+                                      kwargs={"poll_interval": 0.01}, daemon=True)
         cls.thread.start()
+        cls.addClassCleanup(cls.thread.join)
+        cls.addClassCleanup(cls.srv.shutdown)
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.shutdown()
-        orbital.BASE, orbital._hub, orbital.EXECUTOR_ON = cls.old
+    @staticmethod
+    def close_hub():
+        if orbital._hub is not None:
+            orbital._hub.db.close()
 
     def req(self, method, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None

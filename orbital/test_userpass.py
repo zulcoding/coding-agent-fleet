@@ -23,8 +23,9 @@ def unused_adapter(action, node, sid, text, epoch, op_id=None):
 
 class OperatorStoreTest(unittest.TestCase):
     def setUp(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.db_path = Path(tmp) / "hub.db"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_path = Path(tmp.name) / "hub.db"
         self.clock = 1000
         self.password = secrets.token_urlsafe(24)
 
@@ -51,6 +52,12 @@ class OperatorStoreTest(unittest.TestCase):
         audit = stores[0].audit_tail()
         self.assertEqual([e["action"] for e in audit], ["operator_user_create"])
         self.assertNotIn(self.password, json.dumps(audit))
+
+    def test_operator_username_is_only_the_installed_name(self):
+        store = self.open_hub()
+        self.assertIsNone(store.operator_username())
+        store.create_first_operator_user("admin", self.password)
+        self.assertEqual(store.operator_username(), "admin")
 
     def test_password_at_rest(self):
         store = self.open_hub()
@@ -140,20 +147,27 @@ class RateLimitTest(unittest.TestCase):
 
 class UserPassHttpTest(unittest.TestCase):
     def setUp(self):
-        path = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         self.bootstrap = secrets.token_urlsafe(24)
         self.password = secrets.token_urlsafe(24)
         self.operator_token = secrets.token_urlsafe(24)
         self.config = {"ORBITAL_BOOTSTRAP_SECRET": self.bootstrap}
         self.body = {"username": "operator.test", "password": self.password}
-        self.store = hub.Hub(Path(path) / "hub.db", unused_adapter)
+        self.store = hub.Hub(Path(tmp.name) / "hub.db", unused_adapter)
         self.addCleanup(self.store.db.close)
-        self.enterContext(patch.multiple(
-            orbital, _hub=self.store, EXECUTOR_ON=False, EXECUTOR_STATE="OFF",
-            OPERATOR_TOKEN=self.operator_token, _auth_kdf_slots=threading.BoundedSemaphore(4),
-            _setup_limit=orbital._AuthRateLimit(5), _login_limit=orbital._AuthRateLimit(10)))
-        self.enterContext(patch.object(orbital, "_env", side_effect=lambda name: self.config.get(name, "")))
-        self.srv = self.enterContext(orbital.Server(("127.0.0.1", 0), orbital.H))
+        for patcher in (
+            patch.multiple(
+                orbital, _hub=self.store, EXECUTOR_ON=False, EXECUTOR_STATE="OFF",
+                OPERATOR_TOKEN=self.operator_token, _auth_kdf_slots=threading.BoundedSemaphore(4),
+                _setup_limit=orbital._AuthRateLimit(5), _login_limit=orbital._AuthRateLimit(10)),
+            patch.object(orbital, "_env", side_effect=lambda name: self.config.get(name, "")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.srv = orbital.Server(("127.0.0.1", 0), orbital.H)
+        self.srv.daemon_threads = False  # join workers before restoring globals
+        self.addCleanup(self.srv.server_close)
         self.port = self.srv.server_address[1]
         thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
@@ -332,6 +346,15 @@ class UserPassHttpTest(unittest.TestCase):
         self.assertIsNone(self.store.validate_operator_session(token))
         self.assertEqual(self.req("GET", "/api/status", headers=cookie_header)[0], 401)
 
+    def test_cockpit_logout_clears_all_session_storage_credentials(self):
+        status, _, html = self.req("GET", "/")
+        self.assertEqual(status, 200)
+        logout = html.split(b"$('logout').onclick=async()=>{", 1)[1].split(
+            b"async function initAuth()", 1)[0]
+        self.assertIn(
+            b"for(const key of ['orbitalCsrf','orbitalOp','orbitalAcpSend','orbitalSend'])"
+            b"sessionStorage.removeItem(key);\nlocation.assign('/login')", logout)
+
     def test_login_failures_are_generic(self):
         status, headers, expected = self.login()
         self.assertEqual(status, 401)
@@ -365,6 +388,21 @@ class UserPassHttpTest(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assert_no_store(headers)
         self.assertEqual(self.login(username="different")[0], 401)
+
+    def test_distinct_unknown_usernames_share_limit_without_blocking_admin(self):
+        # Use a small table so the old per-name scheme would fill it with
+        # 32 requests instead of needing thousands of loopback requests/KDFs.
+        limit = orbital._AuthRateLimit(10, capacity=16, now=lambda: 0)
+        with patch.object(orbital, "_login_limit", limit):
+            self.assertEqual(self.login()[0], 401)  # name not installed yet
+            self.assertEqual(self.setup_user()[0], 201)
+            for i in range(32):
+                status, _, _ = self.login(username=f"unknown-{i}")
+                self.assertEqual(status, 401 if i < 9 else 429, i)
+            self.assertEqual(self.login(username=[])[0], 429)
+            status, headers, raw = self.login()
+            self.assertEqual(status, 200)
+            self.assert_session_cookies(headers, json.loads(raw)["csrf"])
 
     def test_origin_json_and_length_guards(self):
         for route in ("setup", "login"):

@@ -1253,6 +1253,13 @@ class Hub:
             return self.db.execute(
                 "SELECT 1 FROM operator_users WHERE id=1").fetchone() is not None
 
+    def operator_username(self):
+        """Return the installed username (or None), without reading its hash."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT username FROM operator_users WHERE id=1").fetchone()
+            return row["username"] if row is not None else None
+
     def create_first_operator_user(self, username, password):
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
