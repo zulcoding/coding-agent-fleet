@@ -53,12 +53,6 @@ class OperatorStoreTest(unittest.TestCase):
         self.assertEqual([e["action"] for e in audit], ["operator_user_create"])
         self.assertNotIn(self.password, json.dumps(audit))
 
-    def test_operator_username_is_only_the_installed_name(self):
-        store = self.open_hub()
-        self.assertIsNone(store.operator_username())
-        store.create_first_operator_user("admin", self.password)
-        self.assertEqual(store.operator_username(), "admin")
-
     def test_password_at_rest(self):
         store = self.open_hub()
         store.create_first_operator_user("admin", self.password)
@@ -128,6 +122,12 @@ class OperatorStoreTest(unittest.TestCase):
 
 
 class RateLimitTest(unittest.TestCase):
+    def test_peers_have_independent_budgets(self):
+        limit = orbital._AuthRateLimit(1, capacity=2, now=lambda: 0)
+        self.assertIsNotNone(limit.reserve("192.0.2.1"))
+        self.assertIsNone(limit.reserve("192.0.2.1"))
+        self.assertIsNotNone(limit.reserve("192.0.2.2"))
+
     def test_reservations_are_bounded_and_expire(self):
         clock = 0
         limit = orbital._AuthRateLimit(1, window=10, capacity=1, now=lambda: clock)
@@ -387,19 +387,35 @@ class UserPassHttpTest(unittest.TestCase):
         status, headers, _ = self.login()
         self.assertEqual(status, 429)
         self.assert_no_store(headers)
-        self.assertEqual(self.login(username="different")[0], 401)
+        self.assertEqual(self.login(username="different")[0], 429)
 
-    def test_distinct_unknown_usernames_share_limit_without_blocking_admin(self):
-        # Use a small table so the old per-name scheme would fill it with
-        # 32 requests instead of needing thousands of loopback requests/KDFs.
-        limit = orbital._AuthRateLimit(10, capacity=16, now=lambda: 0)
+    def test_login_limit_responses_do_not_reveal_installed_username(self):
+        self.assertEqual(self.setup_user()[0], 201)
+        wrong = {"password": secrets.token_urlsafe(24)}
+        clock = 0
+        limit = orbital._AuthRateLimit(10, window=600, now=lambda: clock)
         with patch.object(orbital, "_login_limit", limit):
-            self.assertEqual(self.login()[0], 401)  # name not installed yet
-            self.assertEqual(self.setup_user()[0], 201)
-            for i in range(32):
-                status, _, _ = self.login(username=f"unknown-{i}")
-                self.assertEqual(status, 401 if i < 9 else 429, i)
-            self.assertEqual(self.login(username=[])[0], 429)
+            for fields in (wrong, {"username": "different"}, {"username": []}):
+                status, headers, raw = self.login(**fields)
+                self.assertEqual((status, raw), (401, b'{"error":"invalid credentials"}'))
+                self.assertIsNone(headers["Set-Cookie"])
+                self.assert_no_store(headers)
+
+            clock += 600  # Start a fresh budget exhausted solely by unknown names.
+            for i in range(10):
+                self.assertEqual(self.login(username=f"unknown-{i}")[0], 401, i)
+            for fields in (wrong, {"username": "different"}, {"username": []}, {}):
+                status, headers, raw = self.login(**fields)
+                self.assertEqual((status, raw), (429, b'{"error":"too many attempts"}'))
+                self.assertIsNone(headers["Set-Cookie"])
+                self.assert_no_store(headers)
+            self.assertEqual(list(limit.entries), ["127.0.0.1"])
+
+            operator = {"X-Orbital-Operator": self.operator_token}
+            self.assertEqual(self.req("GET", "/api/status", headers=operator)[0], 200)
+            self.assertEqual(self.req("POST", "/api/operator/session", {}, operator)[0], 200)
+
+            clock += 600
             status, headers, raw = self.login()
             self.assertEqual(status, 200)
             self.assert_session_cookies(headers, json.loads(raw)["csrf"])

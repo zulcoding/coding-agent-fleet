@@ -64,9 +64,10 @@ turn it on.
 Passwords are salted and stored as scrypt hashes. Ten consecutive wrong
 passwords lock the account for five minutes in SQLite. In-memory limits reject
 further attempts for the remainder of a ten-minute window after five setup
-failures per peer IP or ten login failures per peer IP and username. Behind a
-proxy, clients may share its peer IP for these limits. These limits do not
-block the header-token break-glass path.
+failures per peer IP or ten login failures per peer IP. All usernames share
+that peer's login budget, so even correct credentials receive HTTP 429 once
+it is exhausted. Behind a proxy, clients may share its peer IP for these
+limits. These limits do not block the header-token break-glass path.
 
 The 12-hour session cookie is HttpOnly and SameSite=Strict. The console reads
 its companion `orbital_csrf` cookie to send the CSRF header across tabs. The

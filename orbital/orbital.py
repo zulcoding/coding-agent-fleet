@@ -1718,24 +1718,19 @@ class H(BaseHTTPRequestHandler):
         ip = self.client_address[0]  # Socket peer, not a client-supplied IP header.
         username, password = d.get("username"), d.get("password")
         setup = self.path == "/api/auth/setup"
-        limit, key = _setup_limit, ip
+        # All credential attempts from a peer share the login budget so
+        # the rate-limit response cannot distinguish known usernames.
+        limit = _setup_limit if setup else _login_limit
         if not _auth_kdf_slots.acquire(blocking=False):
             return self.sendb(429, '{"error":"too many attempts"}')
         slot = None
         failed = False
         try:
-            if not setup:
-                h = hub()
-                installed = h.operator_username()
-                # Only the installed account gets a named bucket; guesses
-                # share one bucket per peer regardless of username syntax.
-                login_username = installed if username == installed else None
-                limit, key = _login_limit, (ip, login_username)
-            slot = limit.reserve(key)
+            slot = limit.reserve(ip)
             if slot is None:
                 return self.sendb(429, '{"error":"too many attempts"}')
+            h = hub()
             if setup:
-                h = hub()
                 given = d.get("bootstrap_secret")
                 try:
                     secret_ok = isinstance(given, str) and hmac.compare_digest(
@@ -1752,14 +1747,14 @@ class H(BaseHTTPRequestHandler):
                 except HubError as e:
                     failed = e.code == 400
                     return self.sendb(e.code, json.dumps({"error": e.msg}))
-            elif not h.verify_operator_password(login_username, password):
+            elif not h.verify_operator_password(username, password):
                 failed = True
                 return self.sendb(401, _LOGIN_FAILED)
             sess = h.create_operator_session(username=username)
             return self._session_response(201 if setup else 200, sess, username)
         finally:
             if slot is not None and not failed:
-                limit.release(key, slot)
+                limit.release(ip, slot)
             _auth_kdf_slots.release()
     def do_GET(self):
         try:
