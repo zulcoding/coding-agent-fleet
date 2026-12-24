@@ -32,6 +32,17 @@ Approve push != merge != deploy.
   neutral/skipped saja = `pending` (bukan pass), pass butuh >=1 SUCCESS exact-head.
 - Skor review hanya dari `scores.json` key `owner/repo#PR@<full-sha>`.
 
+- ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only
+  VM + Oracle + laptop; terdaftar bukan aktivasi, executor tetap OFF.
+  Default tiga node tanpa probe remote; override via `ORBITAL_NODES` JSON
+  di `orbital.env` (mode 600), contoh probe TCP tailnet laptop:
+  `ORBITAL_NODES='[{"node_id":"laptop","label":"Laptop","machine":"kiranitrore","endpoint_type":"http-tailnet","probe":{"kind":"tcp","host":"100.x.y.z","port":47822},"context_cap":272000}]'`
+  Probe host wajib IP loopback/private/tailnet (100.64/10), HTTP probe
+  loopback saja, key berbau secret ditolak, `context_cap` maks 272000.
+  Host/port probe tidak diproyeksikan ke UI. Sesi ACP membawa `node_id`
+  opsional; aksi beralamat node hanya diterima sesi terikat node itu
+  (cross-node ditolak), sesi tanpa `node_id` tampil sebagai unbound.
+
 ## Collector (scheduler fallback)
 Config via env, tanpa default spesifik environment:
 ```bash

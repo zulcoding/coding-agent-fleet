@@ -4,7 +4,7 @@ Auth: operator header token or cookie session for read projections;
 decision, mailbox/ACP and hub writes require the operator header token.
 /hook requires separate Bearer ORBITAL_HOOK_TOKEN. Decisions record-only, bound to the
 server-held fresh approval (full SHA+diff), deduped, atomically persisted."""
-import collections, hashlib, hmac, json, os, re, threading, time, subprocess
+import collections, hashlib, hmac, ipaddress, json, os, re, socket, threading, time, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
 PORT = int(os.environ.get("ORBITAL_PORT", "3020"))
@@ -537,6 +537,9 @@ def _acp_perm(d):
     if not _qi(d.get("expires_at")): return None
     return {"request_id": d["request_id"], "tool": d["tool"], "summary": d["summary"],
             "action_hash": d["action_hash"], "expires_at": d["expires_at"]}
+def _session_node(d):
+    nid = d.get("node_id")
+    return nid if isinstance(nid, str) and NODE_ID_RE.fullmatch(nid) else None
 def _acp_session(d, versioned=False):
     # A version marker belongs on the envelope or in vm_status, never
     # on the session row (where ignoring it could grant legacy controls).
@@ -544,12 +547,17 @@ def _acp_session(d, versioned=False):
     if not _s(d.get("id"), 128) or not d["id"]: return None
     if not _s(d.get("label"), 160) or not d["label"]: return None
     if not _s(d.get("adapter"), 80): return None
+    if d.get("node_id") is not None and not (
+            isinstance(d["node_id"], str)
+            and NODE_ID_RE.fullmatch(d["node_id"])):
+        return None
     if versioned:
         status = _acp_vm_status(d.get("vm_status"), session_id=d["id"], adapter=d["adapter"])
         if status is None: return None
         # v1 is a monitoring contract, not a control handshake. No v1
         # record may inherit actionable legacy flags, transcript or tokens.
         return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+                "node_id": _session_node(d),
                 "observed_at": d.get("observed_at"),
                 "state": ACP_LIFECYCLE_STATES[status["lifecycle"]], "vm_status": status,
                 "capabilities": dict.fromkeys(ACP_CAPS, False), "transcript": [], "pending_permissions": []}
@@ -570,6 +578,7 @@ def _acp_session(d, versioned=False):
     if any(x is None for x in cperms): return None
     if len({p["request_id"] for p in cperms}) != len(cperms): return None
     return {"id": d["id"], "label": d["label"], "adapter": d["adapter"],
+            "node_id": _session_node(d),
             "observed_at": d.get("observed_at"),
             "state": d["state"], "capabilities": ccaps, "transcript": tr,
             "pending_permissions": cperms}  # whitelist: env/token/cwd never projected
@@ -764,6 +773,210 @@ def acp_projection(now=None):
     # entry must not vanish leaving only an ID in sessionStorage.
     d["operations"] = acp_operations()
     return d
+
+# --- ACP node registry (VM + Oracle + laptop) ---------------------------
+# Registration is NOT activation: nodes are read-only health cards until
+# the executor gate opens separately. Config lives in server env
+# (orbital.env mode 600); probe targets must be loopback/private/tailnet
+# so the registry can never become a public-SSRF or exposure surface,
+# and secret-shaped keys are rejected outright (bearer tokens stay in
+# their own env vars, never in the registry JSON).
+NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+NODE_ENDPOINTS = {"local", "ssh", "http-tailnet"}
+NODE_PROBE_KINDS = {"none", "tcp", "http"}
+NODE_CONTEXT_CAP_MAX = 272000
+_NODE_KEYS = {"node_id", "label", "machine", "endpoint_type", "probe",
+              "context_cap"}
+_PROBE_KEYS = {"kind", "host", "port", "path"}
+_SECRET_KEY_RE = re.compile(r"token|secret|password|passwd|api[_-]?key|bearer|credential", re.I)
+DEFAULT_NODES = [
+    {"node_id": "muse-vm", "label": "Muse VM", "machine": "htch-runtime",
+     "endpoint_type": "local", "probe": {"kind": "none"},
+     "context_cap": NODE_CONTEXT_CAP_MAX},
+    {"node_id": "oracle", "label": "Oracle", "machine": "ther12k",
+     "endpoint_type": "ssh",
+     "probe": {"kind": "http", "host": "127.0.0.1", "port": PORT,
+               "path": "/healthz"},
+     "context_cap": NODE_CONTEXT_CAP_MAX},
+    {"node_id": "laptop", "label": "Laptop", "machine": "kiranitrore",
+     "endpoint_type": "http-tailnet", "probe": {"kind": "none"},
+     "context_cap": NODE_CONTEXT_CAP_MAX},
+]
+
+def _private_host(host):
+    """Loopback / RFC1918 / CGNAT-tailnet (100.64/10) literal IPs only.
+    Hostnames are rejected: DNS answers are not a trust boundary."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except Exception:
+        return False
+    return bool(ip.is_loopback or ip.is_private or
+                ip in ipaddress.ip_network("100.64.0.0/10"))
+
+def _clean_probe(p):
+    if not isinstance(p, dict) or set(p) - _PROBE_KEYS:
+        return None
+    if any(_SECRET_KEY_RE.search(k) for k in p):
+        return None
+    kind = p.get("kind", "none")
+    if kind not in NODE_PROBE_KINDS:
+        return None
+    if kind == "none":
+        return {"kind": "none"} if set(p) <= {"kind"} else None
+    host, port = p.get("host"), p.get("port")
+    if not _s(host, 64) or not _private_host(host):
+        return None
+    if type(port) is not int or not 1 <= port <= 65535:
+        return None
+    out = {"kind": kind, "host": host, "port": port}
+    if kind == "http":
+        # HTTP probes are loopback-only (self health); remote nodes get
+        # a bare TCP connect, never an HTTP request with our identity.
+        if not ipaddress.ip_address(host).is_loopback:
+            return None
+        path = p.get("path", "/healthz")
+        if not _s(path, 128) or not re.fullmatch(r"/[A-Za-z0-9_./-]*", path):
+            return None
+        out["path"] = path
+    elif "path" in p:
+        return None
+    return out
+
+def parse_nodes(raw):
+    """Strict ORBITAL_NODES JSON -> (nodes, error). Empty raw = defaults.
+    Any invalid entry fails the whole registry closed (error surfaced,
+    no partial trust) rather than silently dropping a bound node."""
+    if not raw:
+        return [dict(n, probe=dict(n["probe"])) for n in DEFAULT_NODES], None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None, "ORBITAL_NODES is not valid JSON"
+    if not isinstance(data, list) or not 1 <= len(data) <= 16:
+        return None, "ORBITAL_NODES must be a list of 1..16 nodes"
+    out, seen = [], set()
+    for n in data:
+        if not isinstance(n, dict) or set(n) - _NODE_KEYS:
+            return None, "node entry has unknown keys"
+        if any(_SECRET_KEY_RE.search(k) for k in n):
+            return None, "node entry must not carry secrets"
+        nid = n.get("node_id")
+        if not _s(nid, 64) or not NODE_ID_RE.fullmatch(nid) or nid in seen:
+            return None, "bad or duplicate node_id"
+        seen.add(nid)
+        if not _s(n.get("label"), 80) or not n["label"]:
+            return None, "bad node label"
+        if not _s(n.get("machine"), 80) or not n["machine"]:
+            return None, "bad node machine"
+        if n.get("endpoint_type") not in NODE_ENDPOINTS:
+            return None, "bad endpoint_type"
+        cap = n.get("context_cap", NODE_CONTEXT_CAP_MAX)
+        if type(cap) is not int or not 1000 <= cap <= NODE_CONTEXT_CAP_MAX:
+            return None, "context_cap must be <= 272000"
+        probe = _clean_probe(n.get("probe", {"kind": "none"}))
+        if probe is None:
+            return None, "bad probe (private/tailnet host, http loopback only)"
+        out.append({"node_id": nid, "label": n["label"],
+                    "machine": n["machine"],
+                    "endpoint_type": n["endpoint_type"], "probe": probe,
+                    "context_cap": cap})
+    return out, None
+
+def _probe_node(node, connect=None, http_get=None, timeout=2.0):
+    """Read-only reachability. Returns (status, latency_ms|None).
+    status: reachable | unreachable | unknown (no probe configured —
+    never dressed up as healthy)."""
+    probe = node["probe"]
+    if probe["kind"] == "none":
+        return "unknown", None
+    t0 = time.monotonic()
+    try:
+        if probe["kind"] == "tcp":
+            if connect is not None:
+                connect(probe["host"], probe["port"], timeout)
+            else:
+                with socket.create_connection(
+                        (probe["host"], probe["port"]), timeout=timeout):
+                    pass
+        else:
+            if http_get is not None:
+                code = http_get(probe["host"], probe["port"], probe["path"],
+                                timeout)
+            else:
+                with socket.create_connection(
+                        (probe["host"], probe["port"]), timeout=timeout) as s:
+                    s.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n"
+                               % probe["path"]).encode())
+                    code = int(s.recv(64).split()[1])
+            if code != 200:
+                return "unreachable", None
+    except Exception:
+        return "unreachable", None
+    return "reachable", round((time.monotonic() - t0) * 1000, 1)
+
+_nodes_cache = {"at": 0, "value": None, "last_seen": {}}
+_nodes_lock = threading.Lock()
+
+def nodes_projection(now=None, probe_fn=None, sessions=None):
+    """Node cards: registry + cached probe (30s) + bound ACP sessions.
+    Sessions without a node_id are reported as unbound, never guessed
+    onto a node. Probe host/port are NOT projected (tailnet topology
+    stays server-side); only kind + status + latency + last-seen."""
+    now = int(now or time.time())
+    nodes, err = parse_nodes(_env("ORBITAL_NODES"))
+    if err:
+        return {"nodes": [], "error": err, "executor": EXECUTOR_STATE,
+                "unbound_sessions": 0, "as_of": now}
+    if sessions is None:
+        sessions = acp_projection(now=now).get("sessions", [])
+    with _nodes_lock:
+        cache = _nodes_cache
+        fresh = (probe_fn is None and cache["value"] is not None
+                 and now - cache["at"] < 30
+                 and [n["node_id"] for n in cache["value"]] ==
+                     [n["node_id"] for n in nodes])
+        probed = cache["value"] if fresh else None
+        if probed is None:
+            probed = []
+            for n in nodes:
+                status, latency = (probe_fn(n) if probe_fn
+                                   else _probe_node(n))
+                if status == "reachable":
+                    cache["last_seen"][n["node_id"]] = now
+                probed.append({"node_id": n["node_id"], "status": status,
+                               "latency_ms": latency, "checked_at": now})
+            if probe_fn is None:
+                cache["at"], cache["value"] = now, probed
+        last_seen = dict(cache["last_seen"])
+    by_id = {p["node_id"]: p for p in probed}
+    bound = {}
+    unbound = 0
+    for s in sessions:
+        nid = s.get("node_id")
+        if nid in by_id:
+            bound.setdefault(nid, []).append(
+                {"id": s["id"], "label": s["label"], "state": s["state"],
+                 "adapter": s["adapter"]})
+        else:
+            unbound += 1
+    out = []
+    for n in nodes:
+        p = by_id[n["node_id"]]
+        seen = last_seen.get(n["node_id"])
+        out.append({
+            "node_id": n["node_id"], "label": n["label"],
+            "machine": n["machine"], "endpoint_type": n["endpoint_type"],
+            "context_cap": n["context_cap"],
+            "probe_kind": n["probe"]["kind"], "status": p["status"],
+            "latency_ms": p["latency_ms"], "checked_at": p["checked_at"],
+            "last_seen": seen,
+            "stale": seen is None or now - seen > 300,
+            "sessions": bound.get(n["node_id"], []),
+        })
+    return {"nodes": out, "error": None, "executor": EXECUTOR_STATE,
+            "unbound_sessions": unbound, "as_of": now}
+
+
 def validate_acp_action(d, proj, now=None):
     """Return (cleaned, None) or (None, error). Approval is bound to the
     server-held pending permission: request_id + action_hash + expiry must
@@ -777,11 +990,21 @@ def validate_acp_action(d, proj, now=None):
         return None, "bad session"
     sess = next((s for s in proj.get("sessions", []) if s["id"] == d["session_id"]), None)
     if sess is None: return None, "unknown session"
+    # Node binding: an action addressed to a node may only reach a
+    # session bound to that exact node; unbound sessions accept no
+    # node-addressed action (never routed by guess).
+    if "node_id" in d and d["node_id"] is not None:
+        if not (isinstance(d["node_id"], str)
+                and NODE_ID_RE.fullmatch(d["node_id"])):
+            return None, "bad node_id"
+        if sess.get("node_id") != d["node_id"]:
+            return None, "session not bound to node"
     cap = {"steer": "steer", "interrupt": "interrupt", "cancel": "cancel",
            "approve": "permission", "deny": "permission"}[action]
     if not sess["capabilities"].get(cap):
         return None, "capability not supported by adapter"
-    out = {"session_id": sess["id"], "action": action}
+    out = {"session_id": sess["id"], "action": action,
+           "node_id": sess.get("node_id")}
     if action == "steer":
         if not _s(d.get("text"), 8000) or not d["text"].strip():
             return None, "steer text required"
@@ -825,6 +1048,7 @@ def _acp_ops_save(ops):
 def _acp_fingerprint(clean):
     return hashlib.sha256(json.dumps(
         {"session_id": clean["session_id"], "action": clean["action"],
+         "node_id": clean.get("node_id"),
          "request_id": clean.get("request_id"),
          "action_hash": clean.get("action_hash"),
          "text_hash": hashlib.sha256(clean["text"].encode()).hexdigest()
@@ -909,6 +1133,11 @@ def validate_acp_action_shape(d):
     if not _s(d.get("session_id"), 128) or not d["session_id"]:
         return None, "bad session"
     out = {"session_id": d["session_id"], "action": action}
+    if "node_id" in d and d["node_id"] is not None:
+        if not (isinstance(d["node_id"], str)
+                and NODE_ID_RE.fullmatch(d["node_id"])):
+            return None, "bad node_id"
+        out["node_id"] = d["node_id"]
     if action == "steer":
         if not _s(d.get("text"), 8000) or not d["text"].strip():
             return None, "steer text required"
@@ -1143,7 +1372,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",
 .prio.p0{color:var(--fail);border-color:var(--fail)}.prio.p1{color:var(--pend);border-color:var(--pend)}
 .job small{color:var(--mut);display:block;font-size:12px;overflow-wrap:anywhere;margin-top:3px}
 .qcols{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:12px;align-items:start}
-.acpgrid{display:grid;grid-template-columns:clamp(220px,24vw,320px) minmax(0,1fr);gap:12px;align-items:start}
+.nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px}.nodecard{border:1px solid var(--line,#333);border-radius:12px;padding:12px;min-width:0}.nodecard h3{margin:0 0 4px;font-size:15px;overflow-wrap:anywhere}.acpgrid{display:grid;grid-template-columns:clamp(220px,24vw,320px) minmax(0,1fr);gap:12px;align-items:start}
 .acprail{display:flex;flex-direction:column;gap:6px;max-height:520px;overflow:auto}
 .acpsess{text-align:left;width:100%}.acpsess.sel{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
 .acpsess small{display:block;color:var(--mut);font-size:12px}
@@ -1179,6 +1408,11 @@ body{padding-bottom:84px}
 <div class="panel"><h2>Decision List <span class="count">READ-ONLY</span></h2>
 <div id="decisionList"><div class="skel"></div></div>
 <p><small class="mut">Keputusan hanya tercatat lewat kartu approval di bawah (record-only). Daftar ini tidak mengeksekusi apa pun.</small></p></div>
+</div></section>
+<section class="board" aria-label="ACP nodes"><div class="panel">
+<h2>ACP Nodes <span class="count" id="nodesState">…</span></h2>
+<div class="nodegrid" id="nodeGrid"><div class="skel"></div></div>
+<p><small class="mut">Registry read-only: VM + Oracle + laptop. Terdaftar ≠ aktif — executor tetap OFF sampai gate terpisah. Status unknown = probe belum dikonfigurasi, bukan sehat.</small></p>
 </div></section>
 <section class="board" aria-label="ACP monitor intercept"><div class="panel">
 <h2>ACP Sessions — Intercept <span class="count" id="acpState">…</span></h2>
@@ -1489,7 +1723,11 @@ $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
 $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});
 $('floatMailbox').onclick=()=>$('mailboxPanel').scrollIntoView({behavior:'smooth',block:'start'});
-async function load(){let s,f;loadQueue();loadMailbox();loadAcp();
+async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
+$('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');
+$('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
+catch(e){$('nodesState').textContent='offline';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
+async function load(){let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
 [s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}
@@ -1797,6 +2035,10 @@ class H(BaseHTTPRequestHandler):
                 self.sendb(200, json.dumps(hub().node_state(path.rsplit("/", 1)[1])))
             except HubError as e:
                 self.sendb(e.code, json.dumps({"error": e.msg}))
+        elif path == "/api/nodes":
+            if not self._operator_read():
+                return self.sendb(401, '{"error":"operator auth required"}')
+            self.sendb(200, json.dumps(nodes_projection()))
         elif path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
