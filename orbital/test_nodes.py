@@ -313,3 +313,60 @@ class AstraR2RegressionTest(unittest.TestCase):
             d = orbital.nodes_projection(now=30005, sessions=[])
         self.assertEqual(d["nodes"][0]["status"], "unreachable")
         self.assertIsNone(d["nodes"][0]["last_seen"])
+
+
+class AstraR3RegressionTest(unittest.TestCase):
+    def _seed(self, td, prior):
+        import os
+        path = os.path.join(td, "ops.json")
+        with open(path, "w") as f:
+            json.dump([prior], f)
+        return path
+
+    def test_unbound_receipt_not_inherited_after_binding(self):
+        import tempfile
+        clean = {"session_id": "s1", "action": "approve",
+                 "request_id": "r1", "action_hash": "a" * 64}
+        prior = {"id": "x", "operation_id": "op-old-1234",
+                 "fingerprint": orbital._acp_fingerprint(clean),
+                 "dedupe": orbital._acp_dedupe(clean),
+                 "state": "confirmed", "action": "approve",
+                 "session_id": "s1", "node_id": None}
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(orbital, "ACP_ACTIONS", self._seed(td, prior)):
+                # Session now bound to oracle: no inheritance.
+                rec = orbital.acp_reconcile(
+                    clean, "op-new-5678",
+                    resolve_node=lambda sid: (True, "oracle"))
+                self.assertIsNone(rec)
+                # Still unbound: dedupe receipt stands.
+                rec = orbital.acp_reconcile(
+                    clean, "op-new-5678",
+                    resolve_node=lambda sid: (True, None))
+                self.assertEqual(rec[0], 200)
+                # Unresolvable: skip dedupe, caller fails closed.
+                rec = orbital.acp_reconcile(
+                    clean, "op-new-5678",
+                    resolve_node=lambda sid: (False, None))
+                self.assertIsNone(rec)
+                # Same-operation reconcile unchanged (no resolver use).
+                rec = orbital.acp_reconcile(
+                    clean, "op-old-1234",
+                    resolve_node=lambda sid: (True, "oracle"))
+                self.assertEqual(rec[0], 200)
+
+    def test_legacy_receipt_not_inherited_after_binding(self):
+        import tempfile
+        clean = {"session_id": "s1", "action": "approve",
+                 "request_id": "r1", "action_hash": "a" * 64}
+        prior = {"id": "x", "operation_id": "op-old-1234",
+                 "fingerprint": orbital._acp_fingerprint(clean),
+                 "dedupe": orbital._acp_dedupe(clean, legacy=True),
+                 "state": "confirmed", "action": "approve",
+                 "session_id": "s1"}  # no node_id field: pre-registry
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(orbital, "ACP_ACTIONS", self._seed(td, prior)):
+                rec = orbital.acp_reconcile(
+                    clean, "op-new-5678",
+                    resolve_node=lambda sid: (True, "oracle"))
+                self.assertIsNone(rec)

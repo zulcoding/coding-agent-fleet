@@ -1209,7 +1209,8 @@ def _dedupe_matches(prior, clean):
     # and must revalidate against the live permission instead.
     return ("node_id" not in prior and not clean.get("node_id")
             and prior.get("dedupe") == _acp_dedupe(clean, legacy=True))
-def acp_reconcile(clean, operation_id, status_fn=None, now=None):
+def acp_reconcile(clean, operation_id, status_fn=None, now=None,
+                  resolve_node=None):
     """Read-only status/reconciliation for a STORED operation, split from
     new dispatch: never consults the current projection, so an accepted
     approval whose pending permission has since been removed still
@@ -1230,6 +1231,18 @@ def acp_reconcile(clean, operation_id, status_fn=None, now=None):
     if rec is not None and not _fp_matches(rec, clean):
         return 409, {"error": "operation_id already used for a different action"}
     if rec is None and clean["action"] in ("approve", "deny"):
+        if not clean.get("node_id") and resolve_node is not None:
+            # New unaddressed operation: resolve the CURRENT binding
+            # before permission dedupe, so an unbound/legacy receipt
+            # is never inherited by a now-bound session (and a bound
+            # receipt only matches its own node). Unresolvable (stale
+            # snapshot / unknown session) skips dedupe entirely; the
+            # caller then fails closed on fresh-projection validation.
+            ok, node_id = resolve_node(clean["session_id"])
+            if not ok:
+                return None
+            if node_id:
+                clean = {**clean, "node_id": node_id}
         for prior in ops:
             if _dedupe_matches(prior, clean) and \
                prior.get("state") in ("pending", "unknown", "confirmed"):
@@ -2464,7 +2477,18 @@ class H(BaseHTTPRequestHandler):
                     with opener.open(req, timeout=5) as resp:
                         d = json.loads(resp.read(65536))
                     return d.get("state") if isinstance(d, dict) else None
-                rec = acp_reconcile(shape, d.get("operation_id"), _status)
+                def _resolve_node(session_id):
+                    proj = acp_projection()
+                    if proj.get("source") != "REAL-ACP" \
+                            or proj.get("state") != "FRESH":
+                        return False, None
+                    sess = next((x for x in proj.get("sessions", [])
+                                 if x["id"] == session_id), None)
+                    if sess is None:
+                        return False, None
+                    return True, sess.get("node_id")
+                rec = acp_reconcile(shape, d.get("operation_id"), _status,
+                                    resolve_node=_resolve_node)
                 if rec is not None and rec[0] != 0:
                     return self.sendb(rec[0], json.dumps(rec[1]))
                 # New dispatch, or authoritative not_found re-dispatch:
