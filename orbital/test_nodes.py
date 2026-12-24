@@ -217,7 +217,8 @@ class AstraRegressionTest(unittest.TestCase):
         self.assertFalse(orbital._dedupe_matches(prior, oracle))
         self.assertTrue(orbital._dedupe_matches(prior, clean))
         unaddressed = {k: v for k, v in clean.items() if k != "node_id"}
-        self.assertTrue(orbital._dedupe_matches(prior, unaddressed))
+        # new operation id: no binding inheritance
+        self.assertFalse(orbital._dedupe_matches(prior, unaddressed))
         legacy = {"dedupe": orbital._acp_dedupe(clean, legacy=True)}
         self.assertTrue(orbital._dedupe_matches(legacy, unaddressed))
         self.assertFalse(orbital._dedupe_matches(legacy, clean))
@@ -263,3 +264,52 @@ class AstraRegressionTest(unittest.TestCase):
                 now=20000, probe_fn=lambda n: ("reachable", 1.0))
         self.assertTrue(d["nodes"][0]["sessions_stale"])
         self.assertEqual(d["nodes"][0]["sessions_as_of"], 20000 - 3600)
+
+
+class AstraR2RegressionTest(unittest.TestCase):
+    def test_redispatch_refused_when_binding_lost(self):
+        import tempfile, os
+        clean = {"session_id": "s1", "action": "steer", "text": "hi",
+                 "node_id": "laptop"}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "ops.json")
+            with patch.object(orbital, "ACP_ACTIONS", path):
+                code, _ = orbital.acp_dispatch(
+                    clean, "op-redispatch-1",
+                    post_fn=lambda payload: (_ for _ in ()).throw(
+                        TimeoutError()))
+                self.assertEqual(code, 202)
+                unbound = {k: v for k, v in clean.items() if k != "node_id"}
+                sent = []
+                code, body = orbital.acp_dispatch(
+                    unbound, "op-redispatch-1",
+                    post_fn=lambda payload: sent.append(payload) or (200, {}),
+                    status_fn=lambda op: "not_found")
+                self.assertEqual(code, 409)
+                self.assertEqual(sent, [])
+                # Same binding redispatch still works.
+                code, _ = orbital.acp_dispatch(
+                    clean, "op-redispatch-1",
+                    post_fn=lambda payload: (200, {}),
+                    status_fn=lambda op: "not_found")
+                self.assertEqual(code, 200)
+
+    def test_http_path_change_invalidates_cache(self):
+        orbital._nodes_cache.update({"at": 0, "value": None,
+                                     "last_seen": {}, "key": None})
+        def cfg(path):
+            return json.dumps([node(
+                endpoint_type="ssh",
+                probe={"kind": "http", "host": "127.0.0.1", "port": 3020,
+                       "path": path})])
+        with patch.object(orbital, "_env", return_value=cfg("/healthz")), \
+                patch.object(orbital, "_probe_node",
+                             return_value=("reachable", 1.0)):
+            d = orbital.nodes_projection(now=30000, sessions=[])
+        self.assertEqual(d["nodes"][0]["status"], "reachable")
+        with patch.object(orbital, "_env", return_value=cfg("/nope")), \
+                patch.object(orbital, "_probe_node",
+                             return_value=("unreachable", None)):
+            d = orbital.nodes_projection(now=30005, sessions=[])
+        self.assertEqual(d["nodes"][0]["status"], "unreachable")
+        self.assertIsNone(d["nodes"][0]["last_seen"])

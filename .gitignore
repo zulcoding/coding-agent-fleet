@@ -12,3 +12,6 @@ orbital/queue.json
 orbital/feed.json
 orbital/mailbox.json
 __pycache__/
+*.db-wal
+*.db-shm
+orbital/.acp-read-*.lock

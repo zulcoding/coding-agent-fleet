@@ -944,8 +944,8 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
         # Cache identity includes the probe target: reconfiguring a
         # node (e.g. tcp -> none) must not serve the old status.
         cache_key = [(n["node_id"], n["probe"]["kind"],
-                      n["probe"].get("host"), n["probe"].get("port"))
-                     for n in nodes]
+                      n["probe"].get("host"), n["probe"].get("port"),
+                      n["probe"].get("path")) for n in nodes]
         fresh = (probe_fn is None and cache["value"] is not None
                  and now - cache["at"] < 30
                  and cache.get("key") == cache_key)
@@ -956,7 +956,7 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
                 status, latency = (probe_fn(n) if probe_fn
                                    else _probe_node(n))
                 if status == "reachable":
-                    cache["last_seen"][n["node_id"]] = now
+                    cache["last_seen"][repr(cache_key[len(probed)])] = now
                 probed.append({"node_id": n["node_id"], "status": status,
                                "latency_ms": latency, "checked_at": now})
             if probe_fn is None:
@@ -974,9 +974,9 @@ def nodes_projection(now=None, probe_fn=None, sessions=None):
         else:
             unbound += 1
     out = []
-    for n in nodes:
+    for i, n in enumerate(nodes):
         p = by_id[n["node_id"]]
-        seen = last_seen.get(n["node_id"])
+        seen = last_seen.get(repr(cache_key[i]))
         out.append({
             "node_id": n["node_id"], "label": n["label"],
             "machine": n["machine"], "endpoint_type": n["endpoint_type"],
@@ -1200,10 +1200,10 @@ def _dedupe_matches(prior, clean):
         # that explicitly carries a different node never matches.
         return prior.get("node_id") in (None, clean.get("node_id")) \
             or "node_id" not in prior
-    if not clean.get("node_id") and prior.get("node_id"):
-        # Unaddressed retry inherits the stored binding (old UI).
-        return prior.get("dedupe") == _acp_dedupe(
-            {**clean, "node_id": prior["node_id"]})
+    # No inheritance here: dedupe is only consulted for a NEW operation
+    # id, so an unaddressed request must resolve against the live
+    # session binding, never borrow a prior node's confirmed receipt.
+    # (Same-operation retries inherit via _fp_matches instead.)
     # Pre-registry record (no node field): only an unaddressed retry
     # may reconcile it; a node-addressed action is a distinct identity
     # and must revalidate against the live permission instead.
@@ -1321,6 +1321,10 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None,
                "action_hash": clean.get("action_hash"),
                "expires_at": clean.get("expires_at")}  # no steer text stored
         ops.append(rec)
+    if rec.get("node_id") != clean.get("node_id"):
+        # Binding changed since the stored operation (session unbound
+        # or moved nodes): never redispatch under a different binding.
+        return 409, {"error": "node binding changed; redispatch refused"}
     rec["attempts"] = int(rec.get("attempts") or 0) + 1
     rec["state"] = "pending"; rec["updated_at"] = now
     try:
