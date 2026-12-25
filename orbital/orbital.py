@@ -1442,6 +1442,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .composer{position:static;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;display:flex;flex-direction:column;gap:8px}
 .composer textarea{min-height:64px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
+#mailboxPanel .actions>*{flex:1 1 140px;min-width:0}
 .approval{position:static;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));margin:16px 0 10px}
 .approval.idle{border-color:var(--border);background:var(--elev)}
 .approval.idle .warn{color:var(--mut)}
