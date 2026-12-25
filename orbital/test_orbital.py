@@ -824,6 +824,28 @@ class AcpIntercept(unittest.TestCase):
                        "operation_id", "pending/unknown", "orbitalAcpPending"):
             self.assertIn(needle, h)
 
+    def test_ui_cockpit_hierarchy_contract(self):
+        h = orbital.HTML
+        # Cockpit: status bar (executor/nodes/admin), rail, center, inspector,
+        # queue/mailbox views, mobile bottom tabs; approval band sticky above
+        # the sticky composer, no floating mailbox overlay.
+        for needle in ('data-view="sessions"', 'id="nodeHealth"', 'id="authState"',
+                       'class="cockpit"', 'class="panel rail"', 'class="panel center"',
+                       'class="panel inspector"', 'id="queuePanel"', 'id="mailboxPanel"',
+                       'class="tabbar"', 'data-view-btn="queue"',
+                       'data-view-btn="nodes"', 'data-view-btn="mailbox"',
+                       "function setView(v)", "bottom:var(--composer-h)",
+                       "EXECUTOR <b>OFF</b>"):
+            self.assertIn(needle, h)
+        self.assertNotIn("#floatMailbox{position:fixed", h)
+        # Dot R1 P2s: approval evidence never hidden on mobile; node
+        # health chip must go explicit OFFLINE/STALE, never false-healthy.
+        self.assertNotIn(".approval .kv:nth-child", h)
+        self.assertNotIn(".approval>p small{display:none}", h)
+        self.assertIn("nodes OFFLINE", h)
+        self.assertIn("n.stale?'STALE'", h)
+        self.assertNotIn("scrollIntoView({behavior:'smooth',block:'start'})", h)
+
 class FakeAcpBackend:
     """Authoritative backend: applies by operation_id once, can report
     status per operation. Modes simulate accept-then-timeout etc."""

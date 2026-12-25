@@ -430,11 +430,16 @@ console.log('acpSelect ok');"""
         self.assertNotIn("innerHTML=(acpHashWanted?", orbital.HTML)
 
     def test_mobile_approval_band_css(self):
+        # Cockpit: approval band sticks above the sticky composer and the
+        # mobile bottom tab bar (safe-area aware), never under a floating
+        # mailbox overlay.
         self.assertIn("@media(max-width:430px)", orbital.HTML)
         self.assertIn("100dvh", orbital.HTML)
         self.assertIn("safe-area-inset-bottom", orbital.HTML)
-        self.assertIn(".approval{bottom:calc(8px + "
-                      "env(safe-area-inset-bottom))", orbital.HTML)
+        self.assertIn(".approval{bottom:calc(var(--composer-h) + "
+                      "var(--tabbar-h))", orbital.HTML)
+        self.assertIn("--tabbar-h:calc(60px + env(safe-area-inset-bottom))",
+                      orbital.HTML)
 
 
 if __name__ == "__main__":
