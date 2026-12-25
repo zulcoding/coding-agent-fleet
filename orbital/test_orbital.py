@@ -852,6 +852,7 @@ class AcpIntercept(unittest.TestCase):
         # control is labelled, every view button (incl. desktop
         # mailbox) syncs selected state through one setView path.
         self.assertNotIn(".approval{position:sticky", h)
+        self.assertNotIn(".composer{position:sticky", h)
         self.assertNotIn("bottom:calc(var(--composer-h) + var(--tabbar-h))", h)
         for needle in ('id="approvalToggle"', 'aria-controls="approvalDetails"',
                        'id="approvalDetails"', "function setApprovalOpen(open)",
@@ -859,7 +860,7 @@ class AcpIntercept(unittest.TestCase):
                        "○ Tidak ada approval menunggu",
                        "#refreshErr{color:var(--fail);border-color:var(--fail);flex:1 1 100%",
                        "white-space:normal;overflow-wrap:anywhere",
-                       "◐ Gelap", "◑ Terang",
+                       "Tema: Gelap", "Tema: Terang",
                        'id="floatMailbox" data-view-btn="mailbox" aria-pressed="false"',
                        "b.setAttribute('aria-current','page')"):
             self.assertIn(needle, h)

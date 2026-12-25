@@ -1401,7 +1401,7 @@ h1{font-size:16px;letter-spacing:.14em;margin:0;line-height:1.15}h1 small{displa
 .viewnav button{min-height:38px;border-color:transparent;background:transparent;padding:6px 12px}
 .viewnav button.primary{background:var(--accent);color:var(--onacc)}
 .spacer{flex:1}#opToken{width:150px}#refreshErr{color:var(--fail);border-color:var(--fail);flex:1 1 100%;order:99;white-space:normal;overflow-wrap:anywhere;text-align:left;border-radius:8px;padding:8px 12px;line-height:1.45}
-#theme{white-space:nowrap;min-width:88px;line-height:1}
+#theme{white-space:nowrap;min-width:104px;line-height:1}
 /* --- cockpit grid --- */
 .cockpit{display:grid;grid-template-columns:clamp(240px,20vw,300px) minmax(0,1fr) clamp(300px,24vw,380px);gap:12px;padding:12px;align-items:stretch;max-width:1920px;margin:0 auto;width:100%;flex:1;min-height:0}
 .panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px;min-width:0}
@@ -1439,8 +1439,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .diff{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin:0 0 12px 40px;font:13px/20px ui-monospace,monospace}
 .diff div{padding:2px 12px;white-space:pre-wrap;overflow-wrap:anywhere}.diff .add{background:color-mix(in srgb,var(--accent) 12%,transparent)}.diff .del{background:color-mix(in srgb,var(--fail) 12%,transparent);color:var(--fail)}.diff .ctx{color:var(--sec)}
 #acpTranscript{margin-bottom:10px}
-.composer{position:sticky;bottom:0;z-index:20;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;height:var(--composer-h);display:flex;flex-direction:column;gap:8px}
-.composer textarea{flex:1;min-height:44px}
+.composer{position:static;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;display:flex;flex-direction:column;gap:8px}
+.composer textarea{min-height:64px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
 .approval{position:static;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));margin:16px 0 10px}
 .approval.idle{border-color:var(--border);background:var(--elev)}
@@ -1480,13 +1480,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 @media(max-width:900px){:root{--composer-h:232px;--tabbar-h:calc(60px + env(safe-area-inset-bottom))}
 body{padding-bottom:var(--tabbar-h);height:auto;min-height:100dvh}header{padding:8px;gap:6px}#opToken{width:118px}.viewnav{display:none}#fresh{display:none}h1 small{display:none}.composer .actions input{flex:1 1 100%}.composer .actions button{min-width:0;flex:1}
 .cockpit,body[data-view=nodes] .cockpit{grid-template-columns:minmax(0,1fr);padding:8px;height:auto}
-.center{height:auto;overflow:visible}.inspector{display:none}.approval{padding:10px 12px}.composer{height:auto}#approvalCard .kv{font-size:12px;padding:2px 0}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
+.center{height:auto;overflow:visible}.inspector{display:none}.approval{padding:10px 12px}#approvalCard .kv{font-size:12px;padding:2px 0}.approval h3{font-size:14px}#opToken{flex:1 1 110px;width:auto}header button{padding:8px 10px}
 body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{display:block;grid-column:auto}
 #menuBtn{display:block}
 .rail{position:fixed;inset:0 auto 0 0;width:min(320px,88vw);z-index:60;height:100dvh;transform:translateX(-105%);transition:transform .2s;border-radius:0;box-shadow:var(--shadow)}
 .rail.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:59}
 .tool,.diff{margin-left:0}
-.composer{bottom:var(--tabbar-h)}
 .viewpanel{padding:8px}
 .tabbar{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;z-index:70;background:color-mix(in srgb,var(--surface) 96%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
 .tabbar button{min-height:48px;border-color:transparent;background:transparent;font-size:13px}
@@ -1504,7 +1503,7 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token">
 <a href="/login">Login</a><button id="logout">Logout</button>
 <button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
-<button id="theme" aria-label="Ganti tema terang/gelap" title="Tema terang/gelap">◐ Gelap</button></header>
+<button id="theme" aria-label="Ganti tema terang/gelap" title="Tema terang/gelap">Tema: Gelap</button></header>
 <div class="scrim" id="scrim"></div>
 <main class="cockpit" id="cockpit">
 <aside class="panel rail" id="left" aria-label="Sessions dan projects">
@@ -1875,7 +1874,7 @@ $('decisionState').className='st failed';$('decisionState').textContent='× Gaga
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
-$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'◐ Gelap':'◑ Terang'};
+$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'Tema: Gelap':'Tema: Terang'};
 $('approvalToggle').onclick=()=>{approvalUserToggled=true;setApprovalOpen($('approvalDetails').hidden)};
 if(matchMedia('(max-width:900px)').matches)setApprovalOpen(false);
 const close=()=>{if(!$('left').classList.contains('open'))return;$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
