@@ -834,7 +834,7 @@ class AcpIntercept(unittest.TestCase):
                        'class="panel inspector"', 'id="queuePanel"', 'id="mailboxPanel"',
                        'class="tabbar"', 'data-view-btn="queue"',
                        'data-view-btn="nodes"', 'data-view-btn="mailbox"',
-                       "function setView(v)", "bottom:var(--composer-h)",
+                       "function setView(v)", "position:static;border:1px solid var(--accent)",
                        "EXECUTOR <b>OFF</b>"):
             self.assertIn(needle, h)
         self.assertNotIn("#floatMailbox{position:fixed", h)
@@ -846,6 +846,25 @@ class AcpIntercept(unittest.TestCase):
         self.assertIn('id="approveBtn" disabled', h)
         self.assertIn('id="rejectBtn" disabled', h)
         self.assertIn("n.stale?'STALE'", h)
+        # Consolidated #14/#15 visual fix (Dot 86/90): approval is an
+        # in-flow collapsible card, never a sticky overlay on mobile;
+        # offline/no-approval state is neutral, banner wraps, theme
+        # control is labelled, every view button (incl. desktop
+        # mailbox) syncs selected state through one setView path.
+        self.assertNotIn(".approval{position:sticky", h)
+        self.assertNotIn("bottom:calc(var(--composer-h) + var(--tabbar-h))", h)
+        for needle in ('id="approvalToggle"', 'aria-controls="approvalDetails"',
+                       'id="approvalDetails"', "function setApprovalOpen(open)",
+                       'class="approval idle" id="approvalCard"',
+                       "○ Tidak ada approval menunggu",
+                       "#refreshErr{color:var(--fail);border-color:var(--fail);flex:1 1 100%",
+                       "white-space:normal;overflow-wrap:anywhere",
+                       "◐ Gelap", "◑ Terang",
+                       'id="floatMailbox" data-view-btn="mailbox" aria-pressed="false"',
+                       "b.setAttribute('aria-current','page')"):
+            self.assertIn(needle, h)
+        self.assertNotIn("⚠ Approval required — record-only</div>", h)
+        self.assertNotIn("$('floatMailbox').onclick", h)
         self.assertNotIn("scrollIntoView({behavior:'smooth',block:'start'})", h)
 
 class FakeAcpBackend:
@@ -1426,7 +1445,7 @@ loadAcp=()=>loads++;
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
         fn = html[html.index("let acpDraftView"):
-                  html.index("\n$('floatMailbox').onclick")]
+                  html.index("\nasync function loadNodes")]
         script = """
 const assert=require('node:assert/strict');
 const els={acpSendToken:{value:'tok'},acpNote:{textContent:''},acpText:{value:'hello'},
@@ -1472,7 +1491,7 @@ loadAcp=()=>{};
         if not node: self.skipTest("node unavailable")
         html = orbital.HTML
         esc = html[html.index("const esc="):html.index("const stHtml=")]
-        fn = html[html.index("let acpCache"):html.index("\n$('floatMailbox').onclick")]
+        fn = html[html.index("let acpCache"):html.index("\nasync function loadNodes")]
         script = esc + """
 const assert=require('node:assert/strict');
 const els={};const $=id=>els[id]||(els[id]={value:''});

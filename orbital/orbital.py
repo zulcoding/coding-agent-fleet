@@ -1400,7 +1400,8 @@ h1{font-size:16px;letter-spacing:.14em;margin:0;line-height:1.15}h1 small{displa
 .viewnav{display:flex;gap:4px;background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:3px}
 .viewnav button{min-height:38px;border-color:transparent;background:transparent;padding:6px 12px}
 .viewnav button.primary{background:var(--accent);color:var(--onacc)}
-.spacer{flex:1}#opToken{width:150px}#refreshErr{color:var(--fail);border-color:var(--fail)}
+.spacer{flex:1}#opToken{width:150px}#refreshErr{color:var(--fail);border-color:var(--fail);flex:1 1 100%;order:99;white-space:normal;overflow-wrap:anywhere;text-align:left;border-radius:8px;padding:8px 12px;line-height:1.45}
+#theme{white-space:nowrap;min-width:88px;line-height:1}
 /* --- cockpit grid --- */
 .cockpit{display:grid;grid-template-columns:clamp(240px,20vw,300px) minmax(0,1fr) clamp(300px,24vw,380px);gap:12px;padding:12px;align-items:stretch;max-width:1920px;margin:0 auto;width:100%;flex:1;min-height:0}
 .panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px;min-width:0}
@@ -1441,8 +1442,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .composer{position:sticky;bottom:0;z-index:20;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;height:var(--composer-h);display:flex;flex-direction:column;gap:8px}
 .composer textarea{flex:1;min-height:44px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
-.approval{position:sticky;bottom:var(--composer-h);z-index:21;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));box-shadow:var(--shadow);margin:16px 0 10px;max-height:42dvh;overflow-y:auto}
-.approval .kv{padding:2px 0}.approval p{margin:6px 0}.approval .actions{margin-top:8px;position:sticky;bottom:-10px;background:var(--elev);padding:8px 0 2px;z-index:1}
+.approval{position:static;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));margin:16px 0 10px}
+.approval.idle{border-color:var(--border);background:var(--elev)}
+.approval.idle .warn{color:var(--mut)}
+.approvalHead{display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+#approvalToggle{flex:none;min-height:44px;padding:6px 12px;white-space:nowrap}
+#approvalDetails[hidden]{display:none}
+.approval .kv{padding:2px 0}.approval p{margin:6px 0}.approval .actions{margin-top:8px}
 .approval h3{margin:0 0 4px;font-size:15px}.approval .warn{color:var(--pend);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
 #acpPerms .approval{position:static;max-height:none}
 .kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}.kv b{text-align:right;overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:12px}
@@ -1474,12 +1480,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 @media(max-width:900px){:root{--composer-h:232px;--tabbar-h:calc(60px + env(safe-area-inset-bottom))}
 body{padding-bottom:var(--tabbar-h);height:auto;min-height:100dvh}header{padding:8px;gap:6px}#opToken{width:118px}.viewnav{display:none}#fresh{display:none}h1 small{display:none}.composer .actions input{flex:1 1 100%}.composer .actions button{min-width:0;flex:1}
 .cockpit,body[data-view=nodes] .cockpit{grid-template-columns:minmax(0,1fr);padding:8px;height:auto}
-.center{height:auto;overflow:visible}.inspector{display:none}.approval{max-height:44dvh;padding:10px 12px}#approvalCard .kv{font-size:12px;padding:2px 0}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
+.center{height:auto;overflow:visible}.inspector{display:none}.approval{padding:10px 12px}.composer{height:auto}#approvalCard .kv{font-size:12px;padding:2px 0}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
 body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{display:block;grid-column:auto}
 #menuBtn{display:block}
 .rail{position:fixed;inset:0 auto 0 0;width:min(320px,88vw);z-index:60;height:100dvh;transform:translateX(-105%);transition:transform .2s;border-radius:0;box-shadow:var(--shadow)}
 .rail.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:59}
-.tool,.diff{margin-left:0}.approval{bottom:calc(var(--composer-h) + var(--tabbar-h));max-height:40dvh}
+.tool,.diff{margin-left:0}
 .composer{bottom:var(--tabbar-h)}
 .viewpanel{padding:8px}
 .tabbar{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;z-index:70;background:color-mix(in srgb,var(--surface) 96%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
@@ -1494,11 +1500,11 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <span class="badge exec">EXECUTOR <b>OFF</b></span><span id="nodeHealth" aria-label="Node health"><span class="nodechip">nodes: …</span></span>
 <span class="badge" id="authState">Admin: …</span><span class="badge" id="feedBadge">Feed: …</span>
 <span class="badge" id="fresh">freshness: …</span><span class="spacer"></span>
-<nav class="viewnav" aria-label="Cockpit views"><button data-view-btn="sessions" class="primary" aria-pressed="true">Sessions</button><button data-view-btn="queue" aria-pressed="false">Queue</button><button data-view-btn="nodes" aria-pressed="false">Nodes</button><button id="floatMailbox" aria-label="Buka panel mailbox">✉ Mailbox</button></nav>
+<nav class="viewnav" aria-label="Cockpit views"><button data-view-btn="sessions" class="primary" aria-pressed="true">Sessions</button><button data-view-btn="queue" aria-pressed="false">Queue</button><button data-view-btn="nodes" aria-pressed="false">Nodes</button><button id="floatMailbox" data-view-btn="mailbox" aria-pressed="false" aria-label="Buka panel mailbox">✉ Mailbox</button></nav>
 <input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token">
 <a href="/login">Login</a><button id="logout">Logout</button>
 <button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
-<button id="theme" aria-label="Ganti tema terang/gelap" title="Tema terang/gelap">◐</button></header>
+<button id="theme" aria-label="Ganti tema terang/gelap" title="Tema terang/gelap">◐ Gelap</button></header>
 <div class="scrim" id="scrim"></div>
 <main class="cockpit" id="cockpit">
 <aside class="panel rail" id="left" aria-label="Sessions dan projects">
@@ -1518,12 +1524,14 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <div id="acpPerms"></div>
 <p><small class="mut" id="acpHealth">Memuat status backend ACP…</small></p>
 <small class="mut" id="acpNote" role="status"></small>
-<div class="approval" id="approvalCard"><div class="warn">⚠ Approval required — record-only</div>
-<h3>Keputusan operator</h3><div id="approvalBody"></div>
+<div class="approval idle" id="approvalCard"><div class="approvalHead"><div><div class="warn" id="approvalWarn">○ Approval — menunggu feed</div>
+<h3>Keputusan operator</h3><small class="mut" id="approvalSummary">Status approval belum termuat.</small></div>
+<button id="approvalToggle" aria-expanded="true" aria-controls="approvalDetails">Tutup</button></div>
+<div id="approvalDetails"><div id="approvalBody"><div class="empty"><b>Menunggu feed</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div></div>
 <p><small class="mut">Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun. Executor tetap OFF.</small></p>
 <div class="actions"><button class="primary" id="approveBtn" disabled>✓ Approve (record)</button>
 <button class="danger" id="rejectBtn" disabled>× Reject (record)</button></div>
-<p id="decisionState" class="st pending" role="status">◷ Pending</p></div>
+<p id="decisionState" class="st offline" role="status">○ Memuat status approval…</p></div></div>
 <div class="composer"><label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
 <textarea id="acpText" rows="2" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
 <div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" disabled>
@@ -1566,7 +1574,8 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <nav class="tabbar" aria-label="Cockpit tabs"><button data-view-btn="sessions" class="primary" aria-pressed="true">Sessions</button><button data-view-btn="queue" aria-pressed="false">Queue</button><button data-view-btn="nodes" aria-pressed="false">Nodes</button><button data-view-btn="mailbox" aria-pressed="false">Mailbox</button></nav>
 <script>
 const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
-let approval=null,decisions={},feedCache=null,selected=0;
+let approval=null,decisions={},feedCache=null,selected=0,approvalUserToggled=false;
+function setApprovalOpen(open){$('approvalDetails').hidden=!open;const t=$('approvalToggle');t.setAttribute('aria-expanded',open?'true':'false');t.textContent=open?'Tutup':'Buka'}
 const approvalKey=a=>a?[a.repo,a.pr,a.branch,a.sha,a.action,a.additions,a.deletions].join('|'):'';
 const opTok=()=>sessionStorage.getItem('orbitalOp')||'';
 const authFetch=(u,o={})=>{
@@ -1618,8 +1627,11 @@ function renderApproval(){const f=feedCache;if(!f)return;const ap=approval,p=sel
 const match=approvalMatches(ap,p),fresh=f.state==='FRESH',can=!!ap&&fresh&&match;
 const dk=approvalKey(ap),drec=decisions[dk];
 $('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
-const warn=document.querySelector('#approvalCard .warn');
-if(warn)warn.textContent=ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':'⚠ Approval required — record-only';
+const warn=$('approvalWarn'),card=$('approvalCard');
+card.classList.toggle('idle',!can);
+warn.textContent=can?'⚠ Approval required — record-only':ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':ap?'○ Approval tidak bisa diputuskan saat ini':'○ Tidak ada approval menunggu';
+$('approvalSummary').textContent=ap?((ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' · '+(ap.branch||'')+' · SHA '+((ap.sha||'').slice(0,12))+' · '+(ap.action||'')):'Tidak ada approval terikat repo/PR/SHA saat ini.';
+if(can&&!approvalUserToggled)setApprovalOpen(true);
 const reason=f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan';
 const rv=receiptView(drec,can,reason); // no saved state for new key -> receipt cleared to pending/offline
 $('decisionState').className=rv.cls;$('decisionState').textContent=rv.text;
@@ -1822,7 +1834,6 @@ $('acpText').oninput=e=>{if(acpDraftView!==null)acpDrafts.set(acpDraftView,{text
 $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
 $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});
-$('floatMailbox').onclick=()=>setView('mailbox');
 async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
 $('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');const nh=$('nodeHealth');if(nh)nh.innerHTML=(d.nodes||[]).map(n=>{const st=n.stale?'STALE':n.sessions_stale?'sesi STALE':n.status;return '<span class="nodechip" title="'+esc(n.machine)+' · '+esc(st)+'"><i class="dot '+(n.stale||n.sessions_stale?'stale':n.status==='reachable'?'passed':n.status==='unknown'?'offline':'failed')+'"></i>'+esc(n.label)+' · '+esc(st)+'</span>'}).join('')||'<span class="nodechip">nodes: …</span>';
 $('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+(n.sessions_stale?' · sesi STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
@@ -1864,7 +1875,9 @@ $('decisionState').className='st failed';$('decisionState').textContent='× Gaga
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
-$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'◐':'◑'};
+$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'◐ Gelap':'◑ Terang'};
+$('approvalToggle').onclick=()=>{approvalUserToggled=true;setApprovalOpen($('approvalDetails').hidden)};
+if(matchMedia('(max-width:900px)').matches)setApprovalOpen(false);
 const close=()=>{if(!$('left').classList.contains('open'))return;$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
 $('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open');$('menuBtn').setAttribute('aria-expanded','true');$('filter').focus()};
 $('scrim').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
@@ -1886,12 +1899,12 @@ load();setInterval(load,45000)}
 // View switching is presentation only; every API/auth/receipt path above is unchanged.
 function setView(v){document.body.dataset.view=v;
 document.querySelectorAll('[data-view-btn]').forEach(b=>{const on=b.dataset.viewBtn===v;
-b.classList.toggle('primary',on);b.setAttribute('aria-pressed',on?'true':'false')});
-const fm=$('floatMailbox');if(fm)fm.classList.toggle('primary',v==='mailbox');
+b.classList.toggle('primary',on);b.setAttribute('aria-pressed',on?'true':'false');
+if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
 if(v==='sessions')close()}
 document.querySelectorAll('[data-view-btn]').forEach(b=>b.onclick=()=>setView(b.dataset.viewBtn));
 document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href="#approvalCard"]');
-if(a){setView('sessions');setTimeout(()=>$('approvalCard').scrollIntoView({behavior:'smooth',block:'center'}),30)}});
+if(a){setView('sessions');approvalUserToggled=true;setApprovalOpen(true);setTimeout(()=>$('approvalCard').scrollIntoView({behavior:'smooth',block:'center'}),30)}});
 initAuth();
 </script></body></html>"""
 
