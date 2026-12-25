@@ -1377,159 +1377,193 @@ def acp_dispatch(clean, operation_id, post_fn, status_fn=None, now=None,
 HTML = r"""<!doctype html><html lang="id" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ORBITAL Console — Oracle</title>
 <style>
-:root{--bg:#0C0C0E;--surface:#141416;--elev:#1C1C20;--hover:#26262B;--border:#303036;--text:#F2F2F4;--sec:#B4B4BE;--mut:#9999A5;--accent:#FFB36B;--onacc:#171310;--run:#8CBFFF;--pass:#C4CDDC;--pend:#FFB36B;--fail:#FF858D;--stale:#C1A9E8;--off:#9999A5;--shadow:0 12px 32px rgba(0,0,0,.45)}
-[data-theme=light]{--bg:#F3F5F8;--surface:#FFFFFF;--elev:#F8F9FC;--hover:#E9EDF3;--border:#DCE1E9;--text:#182230;--sec:#475569;--mut:#59677B;--accent:#365A91;--onacc:#FFFFFF;--run:#275BA5;--pass:#334155;--pend:#92510B;--fail:#B42338;--stale:#70449B;--off:#59677B;--shadow:0 12px 32px rgba(24,34,48,.14)}
-*{box-sizing:border-box}html{scrollbar-color:var(--border) transparent}body{margin:0;background:var(--bg);color:var(--text);font:14px/20px Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+:root{--bg:#0A0A0B;--surface:#121214;--elev:#1A1A1E;--hover:#232329;--border:#2E2E35;--text:#F2F2F4;--sec:#B8B8C2;--mut:#9A9AA6;--accent:#FFB36B;--onacc:#171310;--run:#FFB36B;--pass:#D8D8E0;--pend:#FFB36B;--fail:#FF858D;--stale:#C9C9D4;--off:#8A8A96;--shadow:0 12px 32px rgba(0,0,0,.5);--composer-h:176px;--tabbar-h:0px;--r:10px}
+[data-theme=light]{--bg:#F4F4F5;--surface:#FFFFFF;--elev:#FAFAFA;--hover:#ECECF0;--border:#DEDEE4;--text:#17171A;--sec:#3F3F46;--mut:#5C5C66;--accent:#9A5B13;--onacc:#FFFFFF;--run:#9A5B13;--pass:#27272A;--pend:#9A5B13;--fail:#B42338;--stale:#52525B;--off:#71717A;--shadow:0 12px 32px rgba(20,20,25,.14)}
+*{box-sizing:border-box}html{scrollbar-color:var(--border) transparent}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/20px Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden;display:flex;flex-direction:column;height:100dvh}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}
-header{position:sticky;top:0;z-index:30;display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(10px);flex-wrap:wrap}
-.logo{display:flex;align-items:center;gap:10px;margin-right:4px}.orbit{width:30px;height:30px;border:2px solid var(--accent);border-radius:50%;position:relative;flex:none}
-.orbit:after{content:"";position:absolute;inset:8px;background:var(--accent);border-radius:50%}.orbit i{position:absolute;top:-4px;right:1px;width:7px;height:7px;background:var(--run);border-radius:50%}
-h1{font-size:17px;letter-spacing:.14em;margin:0}h1 small{display:block;font-size:10px;letter-spacing:.18em;color:var(--mut);font-weight:500}
-.badge{padding:3px 9px;border:1px solid var(--border);border-radius:999px;font-size:11px;color:var(--sec);background:var(--elev);white-space:nowrap}.badge b{color:var(--accent)}
-button{min-height:44px;padding:8px 14px;border-radius:6px;border:1px solid var(--border);background:var(--elev);color:var(--text);cursor:pointer;font:inherit;transition:background .15s,border-color .15s}
-button:hover:not(:disabled){background:var(--hover);border-color:var(--mut)}button.primary{background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:700}
+button{min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--border);background:var(--elev);color:var(--text);cursor:pointer;font:inherit}
+button:hover:not(:disabled){background:var(--hover)}button.primary{background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:700}
 button.danger:hover:not(:disabled){border-color:var(--fail);color:var(--fail)}button:disabled{opacity:.45;cursor:default}
-button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-input{font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;min-height:44px;padding:8px 12px}
-input::placeholder{color:var(--mut)}#filter{width:100%}#opToken{width:170px}.spacer{flex:1}
-.grid{display:grid;grid-template-columns:clamp(232px,19vw,292px) minmax(0,1fr) clamp(292px,23vw,368px);gap:12px;padding:12px;align-items:start;max-width:1920px;margin:auto}
-.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;min-width:0}
-.panel h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:2px 0 12px;display:flex;justify-content:space-between;align-items:center}
-.count{background:var(--hover);color:var(--sec);border-radius:999px;padding:1px 8px;font-size:11px;letter-spacing:0}
-.proj{padding:10px 11px;border:1px solid transparent;border-radius:10px;margin-bottom:4px;cursor:pointer;overflow-wrap:anywhere;transition:background .15s}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input,select{font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:8px;min-height:44px;padding:8px 12px;min-width:0}
+textarea{width:100%;font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:8px;padding:8px 12px;resize:vertical}
+input::placeholder,textarea::placeholder{color:var(--mut)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+/* --- top status bar --- */
+header{position:sticky;top:0;z-index:50;display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--surface) 94%,transparent);backdrop-filter:blur(10px);flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px}.orbit{width:28px;height:28px;border:2px solid var(--accent);border-radius:50%;position:relative;flex:none}
+.orbit:after{content:"";position:absolute;inset:8px;background:var(--accent);border-radius:50%}.orbit i{position:absolute;top:-4px;right:1px;width:7px;height:7px;background:var(--text);border-radius:50%}
+h1{font-size:16px;letter-spacing:.14em;margin:0;line-height:1.15}h1 small{display:block;font-size:10px;letter-spacing:.18em;color:var(--mut);font-weight:500}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;font-size:12px;color:var(--sec);background:var(--elev);white-space:nowrap;min-height:28px}
+.badge b{color:var(--accent)}.badge.exec b{letter-spacing:.08em}
+#nodeHealth{display:inline-flex;gap:6px;flex-wrap:wrap}.nodechip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;font-size:12px;color:var(--sec);background:var(--elev);white-space:nowrap;min-height:28px}
+.viewnav{display:flex;gap:4px;background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:3px}
+.viewnav button{min-height:38px;border-color:transparent;background:transparent;padding:6px 12px}
+.viewnav button.primary{background:var(--accent);color:var(--onacc)}
+.spacer{flex:1}#opToken{width:150px}#refreshErr{color:var(--fail);border-color:var(--fail)}
+/* --- cockpit grid --- */
+.cockpit{display:grid;grid-template-columns:clamp(240px,20vw,300px) minmax(0,1fr) clamp(300px,24vw,380px);gap:12px;padding:12px;align-items:stretch;max-width:1920px;margin:0 auto;width:100%;flex:1;min-height:0}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px;min-width:0}
+.rail,.inspector,.center{height:100%;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.panel h2{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:2px 0 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.panel h2:not(:first-child){margin-top:20px}
+.count{background:var(--hover);color:var(--sec);border-radius:999px;padding:1px 8px;font-size:11px;letter-spacing:0;text-transform:none;white-space:nowrap}
+.viewpanel{display:none;max-width:1400px;margin:0 auto;padding:12px;width:100%;flex:1;min-height:0;overflow-y:auto}
+body[data-view=queue] .cockpit,body[data-view=mailbox] .cockpit{display:none}
+body[data-view=queue] #queuePanel,body[data-view=mailbox] #mailboxPanel{display:block}
+body[data-view=nodes] .cockpit{grid-template-columns:clamp(240px,20vw,300px) minmax(0,1fr) clamp(360px,32vw,520px)}
+/* rail */
+#filter{width:100%;margin-bottom:10px}
+.proj{padding:10px 11px;border:1px solid transparent;border-radius:var(--r);margin-bottom:4px;cursor:pointer;overflow-wrap:anywhere;min-height:44px}
 .proj:hover{background:var(--hover)}.proj.sel{background:var(--elev);border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
 .proj .row{display:flex;gap:8px;align-items:center}.proj b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dot{width:9px;height:9px;border-radius:50%;flex:none}.dot.running{background:var(--run);box-shadow:0 0 0 4px color-mix(in srgb,var(--run) 18%,transparent)}
-.dot.passed{background:var(--pass)}.dot.pending{background:var(--pend)}.dot.failed{background:var(--fail)}.dot.stale{background:var(--stale)}.dot.offline{background:var(--off)}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--off)}
+.dot.running{background:var(--accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent)}
+.dot.passed{background:var(--pass)}.dot.pending{background:transparent;border:2px solid var(--pend)}.dot.failed{background:var(--fail)}.dot.stale{background:var(--stale)}.dot.offline{background:var(--off)}
 .proj small,.mut{color:var(--mut);display:block;font-size:12px}.st{font-weight:600;font-size:12px;white-space:nowrap}
 .running{color:var(--run)}.passed{color:var(--pass)}.pending{color:var(--pend)}.failed{color:var(--fail)}.stale{color:var(--stale)}.offline{color:var(--off)}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.acprail{display:flex;flex-direction:column;gap:6px;margin-bottom:4px}
+.acpsess{text-align:left;width:100%;min-height:56px}.acpsess.sel{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.acpsess small{display:block;color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+/* center transcript + composer */
 .threadHead{border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:14px}
 .threadHead h2{font-size:18px;letter-spacing:0;text-transform:none;color:var(--text);margin:0 0 4px;overflow-wrap:anywhere}
-.meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.chip{font:12px "JetBrains Mono",ui-monospace,monospace;background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:3px 8px;color:var(--sec);overflow-wrap:anywhere}
+.meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.chip{font:12px ui-monospace,monospace;background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:3px 8px;color:var(--sec);overflow-wrap:anywhere}
 .msg{display:flex;gap:10px;margin:0 0 12px}.avatar{width:30px;height:30px;border-radius:50%;background:var(--hover);border:1px solid var(--border);display:grid;place-items:center;font-size:11px;font-weight:700;color:var(--accent);flex:none}
 .bubble{background:var(--elev);border:1px solid var(--border);border-radius:4px 14px 14px 14px;padding:10px 13px;min-width:0;flex:1;overflow-wrap:anywhere}
 .bubble .who{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);margin-bottom:3px}
-.tool{border:1px solid var(--border);border-left:3px solid var(--run);border-radius:6px;background:var(--surface);padding:9px 12px;margin:0 0 12px 40px;overflow-wrap:anywhere}
-.tool .who{font:11px "JetBrains Mono",monospace;color:var(--run);letter-spacing:.06em}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px "JetBrains Mono",ui-monospace,monospace;color:var(--sec);margin:0}
-.diff{border:1px solid var(--border);border-radius:6px;overflow:hidden;margin:0 0 12px 40px;font:13px/20px "JetBrains Mono",monospace}
-.diff div{padding:2px 12px;white-space:pre-wrap;overflow-wrap:anywhere}.diff .add{background:color-mix(in srgb,var(--run) 12%,transparent);color:var(--run)}
-.diff .del{background:color-mix(in srgb,var(--fail) 12%,transparent);color:var(--fail)}.diff .ctx{color:var(--sec)}
-.approval{border:1px solid var(--accent);border-radius:14px;padding:16px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));box-shadow:var(--shadow);margin-top:16px}
+.tool{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;background:var(--surface);padding:9px 12px;margin:0 0 12px 40px;overflow-wrap:anywhere}
+.tool .who{font:11px ui-monospace,monospace;color:var(--accent);letter-spacing:.06em}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,monospace;color:var(--sec);margin:0}
+.diff{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin:0 0 12px 40px;font:13px/20px ui-monospace,monospace}
+.diff div{padding:2px 12px;white-space:pre-wrap;overflow-wrap:anywhere}.diff .add{background:color-mix(in srgb,var(--accent) 12%,transparent)}.diff .del{background:color-mix(in srgb,var(--fail) 12%,transparent);color:var(--fail)}.diff .ctx{color:var(--sec)}
+#acpTranscript{margin-bottom:10px}
+.composer{position:sticky;bottom:0;z-index:20;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;height:var(--composer-h);display:flex;flex-direction:column;gap:8px}
+.composer textarea{flex:1;min-height:44px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
+.approval{position:sticky;bottom:var(--composer-h);z-index:21;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));box-shadow:var(--shadow);margin:16px 0 10px;max-height:42dvh;overflow-y:auto}
+.approval .kv{padding:2px 0}.approval p{margin:6px 0}.approval .actions{margin-top:8px}
 .approval h3{margin:0 0 4px;font-size:15px}.approval .warn{color:var(--pend);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
-.kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}.kv b{text-align:right;overflow-wrap:anywhere;font-family:"JetBrains Mono",monospace;font-size:12px}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.actions button{flex:1;min-width:140px}
-.card{background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px}
+#acpPerms .approval{position:static;max-height:none}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}.kv b{text-align:right;overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:12px}
+/* inspector + boards */
+.card{background:var(--elev);border:1px solid var(--border);border-radius:var(--r);padding:12px;margin-bottom:10px}
 .card.hl{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}.card .row{display:flex;justify-content:space-between;gap:8px;align-items:center}
 .meter{height:6px;background:var(--hover);border-radius:99px;overflow:hidden;margin:6px 0 2px}.meter i{display:block;height:100%;background:var(--accent);border-radius:99px}
-.score{font:700 20px "JetBrains Mono",monospace}.gateNote{color:var(--mut);font-size:12px;display:block;margin-top:3px;overflow-wrap:anywhere}
-.empty{color:var(--mut);padding:22px 16px;border:1px dashed var(--border);border-radius:10px;text-align:center}.empty b{color:var(--sec);display:block;margin-bottom:4px}
-.skel{height:54px;border-radius:10px;margin-bottom:8px;background:linear-gradient(90deg,var(--elev),var(--hover),var(--elev));background-size:200% 100%;animation:sh 1.4s infinite}
-@keyframes sh{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.skel{animation:none}*{transition:none!important}}
-#menuBtn{display:none}.scrim{display:none}#refreshErr{color:var(--fail);border-color:var(--fail)}
-.board{max-width:1920px;margin:12px auto 0;padding:0 12px}.board .panel{padding:14px}
+.score{font:700 20px ui-monospace,monospace}.gateNote{color:var(--mut);font-size:12px;display:block;margin-top:3px;overflow-wrap:anywhere}
+.nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
+.nodecard{border:1px solid var(--border);border-radius:12px;padding:12px;min-width:0;background:var(--elev)}
+.nodecard h3{margin:0 0 4px;font-size:15px;overflow-wrap:anywhere}.nodecard div{overflow-wrap:anywhere}
 .qcounts{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-.qgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
-.job{background:var(--elev);border:1px solid var(--border);border-radius:10px;padding:11px 12px;min-width:0}
+.qgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:10px}
+.job{background:var(--elev);border:1px solid var(--border);border-radius:var(--r);padding:11px 12px;min-width:0}
 .job.stalejob{opacity:.62;border-style:dashed}.job .row{display:flex;gap:8px;align-items:center}
 .job b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.prio{font:700 11px "JetBrains Mono",monospace;border:1px solid var(--border);border-radius:6px;padding:2px 7px;color:var(--sec);flex:none}
+.prio{font:700 11px ui-monospace,monospace;border:1px solid var(--border);border-radius:6px;padding:2px 7px;color:var(--sec);flex:none}
 .prio.p0{color:var(--fail);border-color:var(--fail)}.prio.p1{color:var(--pend);border-color:var(--pend)}
 .job small{color:var(--mut);display:block;font-size:12px;overflow-wrap:anywhere;margin-top:3px}
-.qcols{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:12px;align-items:start}
-.nodegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px}.nodecard{border:1px solid var(--line,#333);border-radius:12px;padding:12px;min-width:0}.nodecard h3{margin:0 0 4px;font-size:15px;overflow-wrap:anywhere}.nodecard div{overflow-wrap:anywhere}.acpgrid{display:grid;grid-template-columns:clamp(220px,24vw,320px) minmax(0,1fr);gap:12px;align-items:start}
-.acprail{display:flex;flex-direction:column;gap:6px;max-height:520px;overflow:auto}
-.acpsess{text-align:left;width:100%}.acpsess.sel{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
-.acpsess small{display:block;color:var(--mut);font-size:12px}
-#acpTranscript{max-height:360px;overflow:auto;margin-bottom:10px}
-textarea{width:100%;font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:8px 12px}
-#floatMailbox{position:fixed;right:max(16px,env(safe-area-inset-right));bottom:max(16px,env(safe-area-inset-bottom));z-index:60;border-radius:999px;background:var(--accent);color:var(--onacc);border-color:var(--accent);font-weight:700;box-shadow:var(--shadow);min-height:52px;padding:10px 20px}
-body{padding-bottom:84px}
-@media(max-width:900px){.qcols{grid-template-columns:minmax(0,1fr)}.board{padding:0 8px;margin-top:8px}.acpgrid{grid-template-columns:minmax(0,1fr)}.acprail{flex-direction:row;overflow-x:auto;max-height:none}.acpsess{min-width:200px}}
-@media(max-width:1200px){.grid{grid-template-columns:clamp(232px,26vw,292px) minmax(0,1fr)}#right{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}#right h2{grid-column:1/-1}}
-@media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr);padding:8px}#menuBtn{display:block}#opToken{width:130px}
-#left{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);z-index:40;transform:translateX(-105%);transition:transform .2s;border-radius:0;overflow:auto;box-shadow:var(--shadow)}
-#left.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:39}
-.tool,.diff{margin-left:0}.approval{position:sticky;bottom:8px;z-index:10}header{padding:8px}}
-@media(max-width:430px){body{min-height:100dvh;padding-bottom:calc(96px + env(safe-area-inset-bottom))}
-.approval{bottom:calc(8px + env(safe-area-inset-bottom));max-height:45dvh;overflow:auto}
-#floatMailbox{bottom:calc(16px + env(safe-area-inset-bottom))}}
-</style></head><body>
-<header><button id="menuBtn" aria-label="Menu project" aria-expanded="false" aria-controls="left">☰</button>
+.empty{color:var(--mut);padding:22px 16px;border:1px dashed var(--border);border-radius:var(--r);text-align:center}.empty b{color:var(--sec);display:block;margin-bottom:4px}
+.skel{height:54px;border-radius:var(--r);margin-bottom:8px;background:linear-gradient(90deg,var(--elev),var(--hover),var(--elev));background-size:200% 100%;animation:sh 1.4s infinite}
+@keyframes sh{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.skel{animation:none}*{transition:none!important}}
+#menuBtn{display:none}.scrim{display:none}
+.tabbar{display:none}
+/* tablet: inspector below center */
+@media(max-width:1200px){body{height:auto;min-height:100dvh}.cockpit,body[data-view=nodes] .cockpit{grid-template-columns:clamp(232px,28vw,292px) minmax(0,1fr)}
+.rail,.center{height:calc(100dvh - 120px)}.inspector{grid-column:1/-1;height:auto;overflow:visible}.viewpanel{overflow:visible}}
+/* mobile: bottom tabs, one column, no floating mailbox */
+@media(max-width:900px){:root{--composer-h:232px;--tabbar-h:calc(60px + env(safe-area-inset-bottom))}
+body{padding-bottom:var(--tabbar-h);height:auto;min-height:100dvh}header{padding:8px;gap:6px}#opToken{width:118px}.viewnav{display:none}#fresh,#feedBadge{display:none}h1 small{display:none}.composer .actions input{flex:1 1 100%}.composer .actions button{min-width:0;flex:1}
+.cockpit,body[data-view=nodes] .cockpit{grid-template-columns:minmax(0,1fr);padding:8px;height:auto}
+.center{height:auto;overflow:visible}.inspector{display:none}.approval{max-height:44dvh;padding:10px 12px}.approval .kv:nth-child(1),.approval .kv:nth-child(3),.approval .kv:nth-child(5){display:none}.approval>p small{display:none}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
+body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{display:block;grid-column:auto}
+#menuBtn{display:block}
+.rail{position:fixed;inset:0 auto 0 0;width:min(320px,88vw);z-index:60;height:100dvh;transform:translateX(-105%);transition:transform .2s;border-radius:0;box-shadow:var(--shadow)}
+.rail.open{transform:none}.scrim.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:59}
+.tool,.diff{margin-left:0}.approval{bottom:calc(var(--composer-h) + var(--tabbar-h));max-height:40dvh}
+.composer{bottom:var(--tabbar-h)}
+.viewpanel{padding:8px}
+.tabbar{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;z-index:70;background:color-mix(in srgb,var(--surface) 96%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
+.tabbar button{min-height:48px;border-color:transparent;background:transparent;font-size:13px}
+.tabbar button.primary{background:var(--accent);color:var(--onacc);font-weight:700}}
+@media(max-width:1550px){#fresh,#feedBadge{display:none}#opToken{width:120px}}
+@media(max-width:430px){.badge{font-size:11px;padding:3px 8px}.nodechip{font-size:11px;padding:3px 8px}h1{font-size:14px}}
+</style></head>
+<body data-view="sessions">
+<header><button id="menuBtn" aria-label="Menu sessions dan project" aria-expanded="false" aria-controls="left">☰</button>
 <div class="logo"><div class="orbit" aria-hidden="true"><i></i></div><h1>ORBITAL<small>CONSOLE · ORACLE</small></h1></div>
-<span class="badge">Oracle · <b>REAL</b></span><span class="badge" id="feedBadge">Feed: …</span>
-<span class="badge">MONITOR-ONLY</span><span class="badge">EXECUTOR <b>OFF</b></span>
+<span class="badge exec">EXECUTOR <b>OFF</b></span><span id="nodeHealth" aria-label="Node health"><span class="nodechip">nodes: …</span></span>
+<span class="badge" id="authState">Admin: …</span><span class="badge" id="feedBadge">Feed: …</span>
 <span class="badge" id="fresh">freshness: …</span><span class="spacer"></span>
+<nav class="viewnav" aria-label="Cockpit views"><button data-view-btn="sessions" class="primary" aria-pressed="true">Sessions</button><button data-view-btn="queue" aria-pressed="false">Queue</button><button data-view-btn="nodes" aria-pressed="false">Nodes</button><button id="floatMailbox" aria-label="Buka panel mailbox">✉ Mailbox</button></nav>
 <input type="password" id="opToken" placeholder="Operator token" aria-label="Operator token">
 <a href="/login">Login</a><button id="logout">Logout</button>
 <button id="refresh">↻ Refresh</button><span class="badge" id="refreshErr" role="alert" style="display:none"></span>
-<button id="theme" aria-label="Ganti tema">Light</button></header>
+<button id="theme" aria-label="Ganti tema terang/gelap" title="Tema terang/gelap">◐</button></header>
 <div class="scrim" id="scrim"></div>
-<section class="board" aria-label="Agent queue board dan decision list"><div class="qcols">
-<div class="panel"><h2>Agent Queue Board <span class="count" id="queueState">…</span></h2>
-<div class="qcounts" id="queueCounts"><span class="badge">Memuat queue…</span></div>
-<div class="qgrid" id="queueJobs"><div class="skel"></div><div class="skel"></div></div>
-<p><small class="mut" id="queueNote">Read-only. Grey/STALE = heartbeat &gt;10 menit, hanya tampilan — bukan lease kedaluwarsa, bukan izin release.</small></p></div>
-<div class="panel"><h2>Decision List <span class="count">READ-ONLY</span></h2>
-<div id="decisionList"><div class="skel"></div></div>
-<p><small class="mut">Keputusan hanya tercatat lewat kartu approval di bawah (record-only). Daftar ini tidak mengeksekusi apa pun.</small></p></div>
-</div></section>
-<section class="board" aria-label="ACP nodes"><div class="panel">
-<h2>ACP Nodes <span class="count" id="nodesState">…</span></h2>
-<div class="nodegrid" id="nodeGrid"><div class="skel"></div></div>
-<p><small class="mut">Registry read-only: VM + Oracle + laptop. Terdaftar ≠ aktif — executor tetap OFF sampai gate terpisah. Status unknown = probe belum dikonfigurasi, bukan sehat.</small></p>
-</div></section>
-<section class="board" aria-label="ACP monitor intercept"><div class="panel">
+<main class="cockpit" id="cockpit">
+<aside class="panel rail" id="left" aria-label="Sessions dan projects">
 <h2>ACP Sessions — Intercept <span class="count" id="acpState">…</span></h2>
-<div class="acpgrid"><div class="acprail" id="acpRail" role="listbox" aria-label="ACP sessions"><div class="skel"></div></div>
-<div><div class="threadHead"><h2 id="acpTitle">Session</h2><div class="mut" id="acpSub">Memuat session ACP…</div>
+<div class="acprail" id="acpRail" role="listbox" aria-label="ACP sessions"><div class="skel"></div></div>
+<h2>Projects / Threads <span class="count" id="projCount">–</span></h2>
+<input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project">
+<div id="projects"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
+<p><small id="feedNote" class="mut"></small></p></aside>
+<section class="panel center" id="center" aria-label="Transcript dan composer">
+<div class="threadHead"><h2 id="threadTitle">Thread</h2>
+<div class="mut" id="threadSub">Memuat feed…</div><div class="meta" id="threadMeta"></div></div>
+<div id="transcript"><div class="skel"></div><div class="skel"></div></div>
+<div class="threadHead"><h2 id="acpTitle">Session</h2><div class="mut" id="acpSub">Memuat session ACP…</div>
 <div class="meta" id="acpCaps"></div></div>
 <div id="acpTranscript"><div class="skel"></div></div>
 <div id="acpPerms"></div>
-<label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
-<textarea id="acpText" rows="3" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
-<div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" style="flex:1" disabled>
-<button class="primary" id="acpSteer" disabled>Steer (antre)</button>
-<button id="acpInterrupt" disabled>Interrupt turn</button>
-<button class="danger" id="acpCancel" disabled>Cancel / close</button></div>
 <p><small class="mut" id="acpHealth">Memuat status backend ACP…</small></p>
 <small class="mut" id="acpNote" role="status"></small>
-</div></div></div></section>
-<button id="floatMailbox" aria-label="Buka panel mailbox">✉ Mailbox</button>
-<section class="board" id="mailboxPanel" aria-label="Mailbox panel"><div class="panel">
-<h2>Mailbox <span class="count" id="mailboxState">…</span></h2>
-<div class="qcounts" id="mailboxCounts"><span class="badge">Memuat mailbox…</span></div>
-<div class="actions" role="tablist" aria-label="Mailbox tabs">
-<button data-mtab="inbox" class="primary">Inbox</button><button data-mtab="sent">Sent</button><button data-mtab="audit">Audit</button></div>
-<div id="mailboxList"><div class="skel"></div></div>
-<h2 style="margin-top:16px">Compose persona</h2>
-<div class="actions"><select id="mbTo" aria-label="Recipient persona"></select>
-<input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2">
-<input type="password" id="mbSendToken" placeholder="Send permission token (terpisah)" aria-label="Send permission token"></div>
-<textarea id="mbBody" rows="3" placeholder="Body — terkirim via backend mailbox yang sama, audit di backend" aria-label="Body" style="width:100%;font:inherit;color:var(--text);background:var(--elev);border:1px solid var(--border);border-radius:6px;padding:8px 12px"></textarea>
-<div class="actions"><button class="primary" id="mbSend">Kirim via mailbox backend</button></div>
-<p><small class="mut" id="mbNote">Standalone mailbox-ui tetap ada (mobile/passkey). Panel ini tidak menduplikasi auth/kill-switch/audit.</small></p>
-</div></section>
-<main class="grid">
-<aside class="panel" id="left" aria-label="Projects dan threads"><h2>Projects / Threads <span class="count" id="projCount">–</span></h2>
-<input type="search" id="filter" placeholder="Filter project / PR…" aria-label="Filter project"><div style="height:10px"></div>
-<div id="projects"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
-<p><small id="feedNote" class="mut"></small></p></aside>
-<section class="panel" aria-label="Thread aktif"><div class="threadHead"><h2 id="threadTitle">Thread</h2>
-<div class="mut" id="threadSub">Memuat feed…</div><div class="meta" id="threadMeta"></div></div>
-<div id="transcript"><div class="skel"></div><div class="skel"></div></div>
 <div class="approval" id="approvalCard"><div class="warn">⚠ Approval required — record-only</div>
 <h3>Keputusan operator</h3><div id="approvalBody"></div>
 <p><small class="mut">Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun. Executor tetap OFF.</small></p>
 <div class="actions"><button class="primary" id="approveBtn">✓ Approve (record)</button>
 <button class="danger" id="rejectBtn">× Reject (record)</button></div>
-<p id="decisionState" class="st pending" role="status">◷ Pending</p></div></section>
-<aside class="panel" id="right" aria-label="Fleet dan gates"><h2>Fleet / Resource <span class="count">REAL</span></h2>
+<p id="decisionState" class="st pending" role="status">◷ Pending</p></div>
+<div class="composer"><label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
+<textarea id="acpText" rows="2" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
+<div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" disabled>
+<button class="primary" id="acpSteer" disabled>Steer (antre)</button>
+<button id="acpInterrupt" disabled>Interrupt turn</button>
+<button class="danger" id="acpCancel" disabled>Cancel / close</button></div></div>
+</section>
+<aside class="panel inspector" id="right" aria-label="Inspector nodes fleet gates">
+<h2>ACP Nodes <span class="count" id="nodesState">…</span></h2>
+<div class="nodegrid" id="nodeGrid"><div class="skel"></div></div>
+<p><small class="mut">Registry read-only: VM + Oracle + laptop. Terdaftar ≠ aktif — executor tetap OFF sampai gate terpisah. Status unknown = probe belum dikonfigurasi, bukan sehat.</small></p>
+<h2>Decision List <span class="count">READ-ONLY</span></h2>
+<div id="decisionList"><div class="skel"></div></div>
+<p><small class="mut">Keputusan hanya tercatat lewat kartu approval (record-only). Daftar ini tidak mengeksekusi apa pun.</small></p>
+<h2>Fleet / Resource <span class="count">REAL</span></h2>
 <div id="fleet"><div class="skel"></div><div class="skel"></div></div>
 <h2>Review Gates <span class="count" id="gateCount">–</span></h2><div id="gates"></div>
 <h2>Containers</h2><div id="containers"></div></aside>
 </main>
+<section class="viewpanel" id="queuePanel" aria-label="Agent queue board"><div class="panel">
+<h2>Agent Queue Board <span class="count" id="queueState">…</span></h2>
+<div class="qcounts" id="queueCounts"><span class="badge">Memuat queue…</span></div>
+<div class="qgrid" id="queueJobs"><div class="skel"></div><div class="skel"></div></div>
+<p><small class="mut" id="queueNote">Read-only. Grey/STALE = heartbeat &gt;10 menit, hanya tampilan — bukan lease kedaluwarsa, bukan izin release.</small></p>
+</div></section>
+<section class="viewpanel" id="mailboxPanel" aria-label="Mailbox panel"><div class="panel">
+<h2>Mailbox <span class="count" id="mailboxState">…</span></h2>
+<div class="qcounts" id="mailboxCounts"><span class="badge">Memuat mailbox…</span></div>
+<div class="actions" role="tablist" aria-label="Mailbox tabs">
+<button data-mtab="inbox" class="primary">Inbox</button><button data-mtab="sent">Sent</button><button data-mtab="audit">Audit</button></div>
+<div id="mailboxList" style="margin-top:12px"><div class="skel"></div></div>
+<h2 style="margin-top:16px">Compose persona</h2>
+<div class="actions"><select id="mbTo" aria-label="Recipient persona"></select>
+<input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2">
+<input type="password" id="mbSendToken" placeholder="Send permission token (terpisah)" aria-label="Send permission token"></div>
+<textarea id="mbBody" rows="3" placeholder="Body — terkirim via backend mailbox yang sama, audit di backend" aria-label="Body" style="margin-top:8px"></textarea>
+<div class="actions" style="margin-top:8px"><button class="primary" id="mbSend">Kirim via mailbox backend</button></div>
+<p><small class="mut" id="mbNote">Standalone mailbox-ui tetap ada (mobile/passkey). Panel ini tidak menduplikasi auth/kill-switch/audit.</small></p>
+</div></section>
+<nav class="tabbar" aria-label="Cockpit tabs"><button data-view-btn="sessions" class="primary" aria-pressed="true">Sessions</button><button data-view-btn="queue" aria-pressed="false">Queue</button><button data-view-btn="nodes" aria-pressed="false">Nodes</button><button data-view-btn="mailbox" aria-pressed="false">Mailbox</button></nav>
 <script>
 const $=id=>document.getElementById(id),icon={running:'● Running',passed:'✓ Passed',pending:'◷ Pending',failed:'× Failed',stale:'◴ Stale',offline:'○ Offline'};
 let approval=null,decisions={},feedCache=null,selected=0;
@@ -1788,9 +1822,9 @@ $('acpText').oninput=e=>{if(acpDraftView!==null)acpDrafts.set(acpDraftView,{text
 $('acpSteer').onclick=()=>acpAction({action:'steer',text:$('acpText').value});
 $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});
-$('floatMailbox').onclick=()=>$('mailboxPanel').scrollIntoView({behavior:'smooth',block:'start'});
+$('floatMailbox').onclick=()=>setView('mailbox');
 async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
-$('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');
+$('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');const nh=$('nodeHealth');if(nh)nh.innerHTML=(d.nodes||[]).map(n=>'<span class="nodechip" title="'+esc(n.machine)+' · '+esc(n.status)+'"><i class="dot '+(n.status==='reachable'?'passed':n.status==='unknown'?'offline':'failed')+'"></i>'+esc(n.label)+'</span>').join('')||'<span class="nodechip">nodes: …</span>';
 $('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+(n.sessions_stale?' · sesi STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
 catch(e){$('nodesState').textContent='offline';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
 async function load(){let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
@@ -1830,7 +1864,7 @@ $('decisionState').className='st failed';$('decisionState').textContent='× Gaga
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
-$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'Light':'Dark'};
+$('theme').onclick=()=>{const h=document.documentElement,n=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=n;$('theme').textContent=n==='dark'?'◐':'◑'};
 const close=()=>{if(!$('left').classList.contains('open'))return;$('left').classList.remove('open');$('scrim').classList.remove('open');$('menuBtn').setAttribute('aria-expanded','false');$('menuBtn').focus()};
 $('menuBtn').onclick=()=>{$('left').classList.add('open');$('scrim').classList.add('open');$('menuBtn').setAttribute('aria-expanded','true');$('filter').focus()};
 $('scrim').onclick=close;document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});
@@ -1845,9 +1879,19 @@ async function initAuth(){
 try{const r=await fetch('/api/auth/state');
 // Preserve token-only access, including existing session deep links, before install.
 const breakGlass=new URLSearchParams(location.search).get('breakglass')==='1'||opTok()||location.hash.startsWith('#session=');
-if(r.ok&&(await r.json()).installed===false&&!breakGlass){location.replace('/install');return}}
+if(r.ok){const inst=(await r.json()).installed;const ae=$('authState');if(ae)ae.textContent=inst?'Admin terpasang':'Admin belum install';if(inst===false&&!breakGlass){location.replace('/install');return}}}
 catch(e){} // An unavailable auth-state endpoint must not disable token access.
 load();setInterval(load,45000)}
+// Cockpit views: sessions (rail+transcript+inspector) / queue / nodes / mailbox.
+// View switching is presentation only; every API/auth/receipt path above is unchanged.
+function setView(v){document.body.dataset.view=v;
+document.querySelectorAll('[data-view-btn]').forEach(b=>{const on=b.dataset.viewBtn===v;
+b.classList.toggle('primary',on);b.setAttribute('aria-pressed',on?'true':'false')});
+const fm=$('floatMailbox');if(fm)fm.classList.toggle('primary',v==='mailbox');
+if(v==='sessions')close()}
+document.querySelectorAll('[data-view-btn]').forEach(b=>b.onclick=()=>setView(b.dataset.viewBtn));
+document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href="#approvalCard"]');
+if(a){setView('sessions');setTimeout(()=>$('approvalCard').scrollIntoView({behavior:'smooth',block:'center'}),30)}});
 initAuth();
 </script></body></html>"""
 
