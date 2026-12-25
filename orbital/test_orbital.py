@@ -843,6 +843,8 @@ class AcpIntercept(unittest.TestCase):
         self.assertNotIn(".approval .kv:nth-child", h)
         self.assertNotIn(".approval>p small{display:none}", h)
         self.assertIn("nodes OFFLINE", h)
+        self.assertIn('id="approveBtn" disabled', h)
+        self.assertIn('id="rejectBtn" disabled', h)
         self.assertIn("n.stale?'STALE'", h)
         self.assertNotIn("scrollIntoView({behavior:'smooth',block:'start'})", h)
 

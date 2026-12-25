@@ -1521,8 +1521,8 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <div class="approval" id="approvalCard"><div class="warn">⚠ Approval required — record-only</div>
 <h3>Keputusan operator</h3><div id="approvalBody"></div>
 <p><small class="mut">Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun. Executor tetap OFF.</small></p>
-<div class="actions"><button class="primary" id="approveBtn">✓ Approve (record)</button>
-<button class="danger" id="rejectBtn">× Reject (record)</button></div>
+<div class="actions"><button class="primary" id="approveBtn" disabled>✓ Approve (record)</button>
+<button class="danger" id="rejectBtn" disabled>× Reject (record)</button></div>
 <p id="decisionState" class="st pending" role="status">◷ Pending</p></div>
 <div class="composer"><label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
 <textarea id="acpText" rows="2" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
