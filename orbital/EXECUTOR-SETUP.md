@@ -109,7 +109,14 @@ real ACP manager, or reuse a production database for this rehearsal.
 
 ```bash
 python3 -m unittest discover -s orbital -p 'test_*.py' -v
+python3 orbital/preflight.py  # executor-OFF mock rehearsal, read-only
 ```
+
+Preflight checks executor OFF, required config key names (never secret
+values; bootstrap key presence only), env-file mode 600, runtime files,
+mock node-registry probes (no network), and an in-memory approval
+dry-run against the real validator. It writes nothing and proves
+nothing live.
 
 Record the commit, runtime versions, results/skips, and any deviation:
 

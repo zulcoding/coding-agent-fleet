@@ -135,6 +135,21 @@ Setup config + proof checklist Pi ACP: [`EXECUTOR-SETUP.md`](EXECUTOR-SETUP.md);
 semantics: [`EXECUTOR-CONTRACT.md`](EXECUTOR-CONTRACT.md). Aktivasi/deploy
 bukan bagian merge — executor tetap OFF sampai operator mengaktifkan.
 
+## Preflight (mock, executor OFF)
+Sebelum install / sesudah ubah config, operator bisa rehearsal read-only:
+```bash
+python3 orbital/preflight.py [--base /opt/orbital] [--json]
+```
+Cek: executor OFF (`ORBITAL_EXECUTOR=1` = FAIL), key config wajib ada
+(nama saja — nilai secret tidak dibaca/dicetak; key bootstrap hanya
+dilaporkan keberadaannya supaya dihapus setelah admin terinstall),
+`orbital.env` mode 600, file runtime lengkap, port valid (tanpa bind),
+registry node ter-parse dengan probe mock (tanpa network, tidak pernah
+mengaku reachable), dan approval dry-run in-memory lewat validator asli
+(fresh terikat, stale dilabeli STALE, SHA pendek ditolak; tidak ada yang
+dipersist). Exit 0 = tidak ada FAIL (WARN boleh), 1 = ada FAIL.
+Preflight lolos bukan aktivasi/deploy/bukti live.
+
 ## Test
 From the repository root:
 ```bash
