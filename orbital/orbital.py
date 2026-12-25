@@ -1442,7 +1442,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .composer{position:static;background:var(--surface);border-top:1px solid var(--border);padding:10px 0 2px;display:flex;flex-direction:column;gap:8px}
 .composer textarea{min-height:64px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
-#mailboxPanel .actions>*{flex:1 1 140px;min-width:0}
+#mailboxPanel .composeRow>*{min-width:0}
+@media(max-width:900px){#mailboxPanel .composeRow{display:grid;grid-template-columns:minmax(0,1fr)}#mailboxPanel .composeRow>*{width:100%;min-height:44px}}
 .approval{position:static;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));margin:16px 0 10px}
 .approval.idle{border-color:var(--border);background:var(--elev)}
 .approval.idle .warn{color:var(--mut)}
@@ -1564,7 +1565,7 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <button data-mtab="inbox" class="primary">Inbox</button><button data-mtab="sent">Sent</button><button data-mtab="audit">Audit</button></div>
 <div id="mailboxList" style="margin-top:12px"><div class="skel"></div></div>
 <h2 style="margin-top:16px">Compose persona</h2>
-<div class="actions"><select id="mbTo" aria-label="Recipient persona"></select>
+<div class="actions composeRow"><select id="mbTo" aria-label="Recipient persona"></select>
 <input id="mbSubject" placeholder="Subject" aria-label="Subject" style="flex:2">
 <input type="password" id="mbSendToken" placeholder="Send permission token (terpisah)" aria-label="Send permission token"></div>
 <textarea id="mbBody" rows="3" placeholder="Body — terkirim via backend mailbox yang sama, audit di backend" aria-label="Body" style="margin-top:8px"></textarea>
@@ -1630,7 +1631,7 @@ $('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
 const warn=$('approvalWarn'),card=$('approvalCard');
 card.classList.toggle('idle',!can);
 warn.textContent=can?'⚠ Approval required — record-only':ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':ap?'○ Approval tidak bisa diputuskan saat ini':'○ Tidak ada approval menunggu';
-$('approvalSummary').textContent=ap?((ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' · '+(ap.branch||'')+' · SHA '+((ap.sha||'').slice(0,12))+' · '+(ap.action||'')):'Tidak ada approval terikat repo/PR/SHA saat ini.';
+$('approvalSummary').textContent=ap?((ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' · '+(ap.branch||'')+' · SHA '+((ap.sha||'').slice(0,12))+' · diff '+(ap.diff||'-')+' · '+(ap.action||'')):'Tidak ada approval terikat repo/PR/SHA saat ini.';
 if(can&&!approvalUserToggled)setApprovalOpen(true);
 const reason=f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan';
 const rv=receiptView(drec,can,reason); // no saved state for new key -> receipt cleared to pending/offline

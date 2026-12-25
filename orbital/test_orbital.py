@@ -862,7 +862,9 @@ class AcpIntercept(unittest.TestCase):
                        "white-space:normal;overflow-wrap:anywhere",
                        "Tema: Gelap", "Tema: Terang",
                        'id="floatMailbox" data-view-btn="mailbox" aria-pressed="false"',
-                       "b.setAttribute('aria-current','page')"):
+                       "b.setAttribute('aria-current','page')",
+                       'class="actions composeRow"',
+                       "#mailboxPanel .composeRow{display:grid;grid-template-columns:minmax(0,1fr)}"):
             self.assertIn(needle, h)
         self.assertNotIn("⚠ Approval required — record-only</div>", h)
         self.assertNotIn("$('floatMailbox').onclick", h)
