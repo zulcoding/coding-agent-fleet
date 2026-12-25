@@ -838,6 +838,12 @@ class AcpIntercept(unittest.TestCase):
                        "EXECUTOR <b>OFF</b>"):
             self.assertIn(needle, h)
         self.assertNotIn("#floatMailbox{position:fixed", h)
+        # Dot R1 P2s: approval evidence never hidden on mobile; node
+        # health chip must go explicit OFFLINE/STALE, never false-healthy.
+        self.assertNotIn(".approval .kv:nth-child", h)
+        self.assertNotIn(".approval>p small{display:none}", h)
+        self.assertIn("nodes OFFLINE", h)
+        self.assertIn("n.stale?'STALE'", h)
         self.assertNotIn("scrollIntoView({behavior:'smooth',block:'start'})", h)
 
 class FakeAcpBackend:

@@ -1442,7 +1442,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .composer textarea{flex:1;min-height:44px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1;min-width:120px}.actions input{flex:1}
 .approval{position:sticky;bottom:var(--composer-h);z-index:21;border:1px solid var(--accent);border-radius:14px;padding:10px 14px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 9%,var(--elev)),var(--elev));box-shadow:var(--shadow);margin:16px 0 10px;max-height:42dvh;overflow-y:auto}
-.approval .kv{padding:2px 0}.approval p{margin:6px 0}.approval .actions{margin-top:8px}
+.approval .kv{padding:2px 0}.approval p{margin:6px 0}.approval .actions{margin-top:8px;position:sticky;bottom:-10px;background:var(--elev);padding:8px 0 2px;z-index:1}
 .approval h3{margin:0 0 4px;font-size:15px}.approval .warn{color:var(--pend);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
 #acpPerms .approval{position:static;max-height:none}
 .kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)}.kv span{color:var(--mut)}.kv b{text-align:right;overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:12px}
@@ -1472,9 +1472,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/20px ui-monospace,mono
 .rail,.center{height:calc(100dvh - 120px)}.inspector{grid-column:1/-1;height:auto;overflow:visible}.viewpanel{overflow:visible}}
 /* mobile: bottom tabs, one column, no floating mailbox */
 @media(max-width:900px){:root{--composer-h:232px;--tabbar-h:calc(60px + env(safe-area-inset-bottom))}
-body{padding-bottom:var(--tabbar-h);height:auto;min-height:100dvh}header{padding:8px;gap:6px}#opToken{width:118px}.viewnav{display:none}#fresh,#feedBadge{display:none}h1 small{display:none}.composer .actions input{flex:1 1 100%}.composer .actions button{min-width:0;flex:1}
+body{padding-bottom:var(--tabbar-h);height:auto;min-height:100dvh}header{padding:8px;gap:6px}#opToken{width:118px}.viewnav{display:none}#fresh{display:none}h1 small{display:none}.composer .actions input{flex:1 1 100%}.composer .actions button{min-width:0;flex:1}
 .cockpit,body[data-view=nodes] .cockpit{grid-template-columns:minmax(0,1fr);padding:8px;height:auto}
-.center{height:auto;overflow:visible}.inspector{display:none}.approval{max-height:44dvh;padding:10px 12px}.approval .kv:nth-child(1),.approval .kv:nth-child(3),.approval .kv:nth-child(5){display:none}.approval>p small{display:none}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
+.center{height:auto;overflow:visible}.inspector{display:none}.approval{max-height:44dvh;padding:10px 12px}#approvalCard .kv{font-size:12px;padding:2px 0}.approval h3{font-size:14px}#opToken{width:92px}header button{padding:8px 10px}
 body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{display:block;grid-column:auto}
 #menuBtn{display:block}
 .rail{position:fixed;inset:0 auto 0 0;width:min(320px,88vw);z-index:60;height:100dvh;transform:translateX(-105%);transition:transform .2s;border-radius:0;box-shadow:var(--shadow)}
@@ -1485,7 +1485,7 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 .tabbar{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;z-index:70;background:color-mix(in srgb,var(--surface) 96%,transparent);backdrop-filter:blur(10px);border-top:1px solid var(--border);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
 .tabbar button{min-height:48px;border-color:transparent;background:transparent;font-size:13px}
 .tabbar button.primary{background:var(--accent);color:var(--onacc);font-weight:700}}
-@media(max-width:1550px){#fresh,#feedBadge{display:none}#opToken{width:120px}}
+@media(max-width:1550px){#fresh{display:none}#opToken{width:120px}}
 @media(max-width:430px){.badge{font-size:11px;padding:3px 8px}.nodechip{font-size:11px;padding:3px 8px}h1{font-size:14px}}
 </style></head>
 <body data-view="sessions">
@@ -1824,9 +1824,9 @@ $('acpInterrupt').onclick=()=>acpAction({action:'interrupt'});
 $('acpCancel').onclick=()=>acpAction({action:'cancel'});
 $('floatMailbox').onclick=()=>setView('mailbox');
 async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
-$('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');const nh=$('nodeHealth');if(nh)nh.innerHTML=(d.nodes||[]).map(n=>'<span class="nodechip" title="'+esc(n.machine)+' · '+esc(n.status)+'"><i class="dot '+(n.status==='reachable'?'passed':n.status==='unknown'?'offline':'failed')+'"></i>'+esc(n.label)+'</span>').join('')||'<span class="nodechip">nodes: …</span>';
+$('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');const nh=$('nodeHealth');if(nh)nh.innerHTML=(d.nodes||[]).map(n=>{const st=n.stale?'STALE':n.sessions_stale?'sesi STALE':n.status;return '<span class="nodechip" title="'+esc(n.machine)+' · '+esc(st)+'"><i class="dot '+(n.stale||n.sessions_stale?'stale':n.status==='reachable'?'passed':n.status==='unknown'?'offline':'failed')+'"></i>'+esc(n.label)+' · '+esc(st)+'</span>'}).join('')||'<span class="nodechip">nodes: …</span>';
 $('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+(n.sessions_stale?' · sesi STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
-catch(e){$('nodesState').textContent='offline';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
+catch(e){$('nodesState').textContent='offline';const nh=$('nodeHealth');if(nh)nh.innerHTML='<span class="nodechip"><i class="dot failed"></i>nodes OFFLINE · '+new Date().toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB</span>';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
 async function load(){let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
@@ -1834,7 +1834,7 @@ if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
 catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — login atau masukkan operator token / data lama mungkin stale';return}
 $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB';
 const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
-$('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>';
+$('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>'+(s.ts?' · '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
 $('feedNote').textContent=f.source==='MISSING'?'Feed belum pernah masuk (MISSING) — bukan sample. Feed nyata masuk via POST /hook (scheduler fallback 15m). Fleet/resource REAL dari Oracle.'
 :f.source==='INVALID'?'Feed di disk rusak/tidak valid (INVALID) — ditampilkan kosong, bukan sample.'
 :'Feed nyata dari hook'+(f.pr_total!==undefined?' · '+f.pr_total+' PR terbuka':'')+' · '+(f.ts?new Date(f.ts*1000).toLocaleString('id-ID')+' WIB':'-')+(stale?' · STALE >30m':'');
