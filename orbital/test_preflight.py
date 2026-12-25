@@ -7,6 +7,7 @@ and mode semantics mirror the server.
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -176,6 +177,95 @@ class PreflightTest(unittest.TestCase):
                     code = preflight.main(["--base", d])
             self.assertEqual(code, 1)
             self.assertIn("FAILED", out.getvalue())
+
+    def test_export_and_leading_ws_forms_ignored_like_runtime(self):
+        # Dot P1: export/whitespace executor first must not mask the
+        # plain later line the server actually reads (server ON).
+        with tempfile.TemporaryDirectory() as d:
+            for prefix in ("export ", "  ", "\t"):
+                env_path = make_base(
+                    d, ("%sORBITAL_EXECUTOR=0\nORBITAL_EXECUTOR=1\n"
+                        "ORBITAL_OPERATOR_TOKEN=<redacted>\n"
+                        "ORBITAL_HOOK_TOKEN=<redacted>\n") % prefix)
+                env, present, _ = preflight.collect_config(
+                    d, env_files=[env_path], environ={})
+                self.assertEqual(env["ORBITAL_EXECUTOR"], "1", prefix)
+                report = self.run_pf(d, env=env, present=present,
+                                     env_path=env_path)
+                self.assertEqual(report["executor"], "ON", prefix)
+                self.assertFalse(report["ok"], prefix)
+            present, values = preflight.scan_env_file(env_path)
+            self.assertEqual(values["ORBITAL_EXECUTOR"], "1")
+
+    def test_cross_file_empty_first_required_key_not_rescued(self):
+        # Dot P1: base empty first + /etc non-empty later = server
+        # picks empty; presence must not union across files.
+        with tempfile.TemporaryDirectory() as d:
+            base_env = make_base(
+                d, "ORBITAL_OPERATOR_TOKEN=\n"
+                "ORBITAL_HOOK_TOKEN=hook-dummy\n")
+            etc_env = os.path.join(d, "etc.env")
+            with open(etc_env, "w") as f:
+                f.write("ORBITAL_OPERATOR_TOKEN=" + TOKEN_SENTINEL + "\n")
+            env, present, _ = preflight.collect_config(
+                d, env_files=[base_env, etc_env], environ={})
+            self.assertNotIn("ORBITAL_OPERATOR_TOKEN", present)
+            self.assertIn("ORBITAL_HOOK_TOKEN", present)
+            self.assertNotIn(TOKEN_SENTINEL, json.dumps(env))
+            report = self.run_pf(d, env=env, present=present,
+                                 env_path=base_env)
+            self.assertEqual(check(report, "required_keys")["status"],
+                             "fail")
+            # No exact line in base at all: /etc value does count.
+            with open(base_env, "w") as f:
+                f.write("ORBITAL_HOOK_TOKEN=hook-dummy\n")
+            env, present, _ = preflight.collect_config(
+                d, env_files=[base_env, etc_env], environ={})
+            self.assertIn("ORBITAL_OPERATOR_TOKEN", present)
+
+    def test_process_env_precedence_mirrors_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            env_path = make_base(
+                d, "ORBITAL_EXECUTOR=1\n"
+                "ORBITAL_OPERATOR_TOKEN=op-dummy\n")
+            # Empty process env falls through to the file.
+            env, present, _ = preflight.collect_config(
+                d, env_files=[env_path],
+                environ={"ORBITAL_EXECUTOR": "",
+                         "ORBITAL_OPERATOR_TOKEN": ""})
+            self.assertEqual(env["ORBITAL_EXECUTOR"], "1")
+            self.assertIn("ORBITAL_OPERATOR_TOKEN", present)
+            # Non-empty process env wins over the file.
+            env, present, _ = preflight.collect_config(
+                d, env_files=[env_path],
+                environ={"ORBITAL_EXECUTOR": "0"})
+            self.assertEqual(env["ORBITAL_EXECUTOR"], "0")
+            self.assertIsNone(env["ORBITAL_PORT"])
+
+    def test_cli_json_malformed_and_empty_port_fail_not_crash(self):
+        # Dot P2: fresh interpreter, malformed/empty ORBITAL_PORT
+        # must yield port_config FAIL JSON, never an import traceback.
+        script = os.path.join(os.path.dirname(
+            os.path.abspath(__file__)), "preflight.py")
+        with tempfile.TemporaryDirectory() as d:
+            make_base(d, "ORBITAL_EXECUTOR=0\n"
+                      "ORBITAL_NODES=\n"
+                      "ORBITAL_OPERATOR_TOKEN="
+                      + TOKEN_SENTINEL + "\n"
+                      "ORBITAL_HOOK_TOKEN=hook-dummy\n")
+            for bad in ("abc", "", "0", "65536"):
+                proc = subprocess.run(
+                    [sys.executable, script, "--base", d, "--json"],
+                    capture_output=True, text=True, timeout=30,
+                    env={"PATH": os.environ.get("PATH", ""),
+                         "ORBITAL_PORT": bad})
+                self.assertEqual(proc.returncode, 1, (bad, proc.stderr))
+                self.assertNotIn("Traceback", proc.stderr)
+                report = json.loads(proc.stdout)
+                self.assertFalse(report["ok"], bad)
+                self.assertEqual(
+                    check(report, "port_config")["status"], "fail", bad)
+                self.assertNotIn(TOKEN_SENTINEL, proc.stdout)
 
 
 if __name__ == "__main__":

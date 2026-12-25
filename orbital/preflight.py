@@ -15,10 +15,16 @@ config change, while the executor stays OFF:
   to remove it after installing the admin (the admin install itself
   stays a manual operator step).
 
-Importing ``orbital`` for its validators shares the server module;
-its import reads the operator/hook tokens the same way the server
-does, but preflight never outputs them, and the bootstrap secret is
-not read at import time (only an /install request reads it).
+Config resolution mirrors ``orbital._env`` exactly: a non-empty
+process-env value wins; otherwise the first line starting exactly
+with ``NAME=`` across base/orbital.env then /etc/orbital.env wins,
+even when that first value is empty. Leading-whitespace and
+``export`` forms are ignored, exactly as the server ignores them.
+Secret keys are resolved to a presence boolean only.
+
+``orbital`` is imported lazily, only for its pure validators, with
+ORBITAL_PORT temporarily sanitized so a malformed port is reported
+as a port_config failure instead of crashing the import.
 
 A passing preflight is NOT activation, deploy, or live proof. The
 executor remains OFF until an operator separately enables it.
@@ -49,22 +55,52 @@ def _load_orbital():
     return module
 
 
-orbital = _load_orbital()
+_orbital_cache = {}
+
+
+def _get_orbital():
+    """Lazy-load orbital validators; never let module init crash
+    preflight. orbital.py parses ORBITAL_PORT at import, so a
+    malformed/empty value is swapped for the default during import
+    only (validators do not use PORT) and restored after; the real
+    value is judged by the port_config check. Other import errors
+    are cached and surfaced as check failures, not tracebacks.
+    """
+    if "module" not in _orbital_cache:
+        saved = os.environ.get("ORBITAL_PORT")
+        try:
+            int(saved) if saved is not None else None
+        except ValueError:
+            os.environ["ORBITAL_PORT"] = "3020"
+        try:
+            _orbital_cache["module"] = _load_orbital()
+        except Exception as exc:  # report, do not crash preflight
+            _orbital_cache["module"] = None
+            _orbital_cache["error"] = type(exc).__name__
+        finally:
+            if saved is None:
+                os.environ.pop("ORBITAL_PORT", None)
+            else:
+                os.environ["ORBITAL_PORT"] = saved
+    return _orbital_cache["module"]
+
+
 NONSECRET_KEYS = ("ORBITAL_EXECUTOR", "ORBITAL_NODES", "ORBITAL_PORT")
 REQUIRED_KEYS = ("ORBITAL_OPERATOR_TOKEN", "ORBITAL_HOOK_TOKEN")
 BOOTSTRAP_KEY = "ORBITAL_BOOTSTRAP_SECRET"
 RUNTIME_FILES = ("orbital.py", "hub.py", "pi_adapter.py")
-_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
-_NONEMPTY_RE = re.compile(r"=\s*\S")
+_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
 
 
 def scan_env_file(path):
     """Return (present_keys, nonsecret_values) for an env file.
 
-    Key names only for secret keys: the value side of a line is never
-    captured for them (non-emptiness is a boolean regex test).
-    First occurrence wins, mirroring orbital._env. A key with an
-    empty first value counts as absent, also mirroring _env.
+    Runtime syntax only, mirroring orbital._env: a line counts only
+    when it starts exactly with ``NAME=`` (leading whitespace and
+    ``export`` forms are ignored, as the server ignores them).
+    First exact occurrence wins; an empty first value counts as
+    absent. Secret values are reduced to a presence boolean and
+    never stored or returned.
     """
     present, values, seen = set(), {}, set()
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -76,14 +112,74 @@ def scan_env_file(path):
             if key in seen:
                 continue
             seen.add(key)
-            if key == BOOTSTRAP_KEY or _NONEMPTY_RE.search(line):
+            # Same value semantics as orbital._env: rest of line,
+            # stripped, quotes preserved (parse_nodes unwraps its
+            # own; a quoted "1" is not exactly 1, so OFF).
+            value = line.strip().split("=", 1)[1]
+            if key == BOOTSTRAP_KEY or value:
                 present.add(key)
             if key in NONSECRET_KEYS:
-                # Same value semantics as orbital._env: rest of line,
-                # stripped, quotes preserved (parse_nodes unwraps its
-                # own; a quoted "1" is not exactly 1, so OFF).
-                values[key] = line.strip().split("=", 1)[1]
+                values[key] = value
     return present, values
+
+
+def _first_exact_value(name, env_files):
+    """First ``NAME=`` line across env_files in order, exactly as
+    orbital._env scans them: returns its value (possibly empty), or
+    None when no file has an exact line. An empty first value is a
+    real result and stops the scan; later files are not consulted.
+    """
+    for path in env_files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith(name + "="):
+                        return line.strip().split("=", 1)[1]
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_nonsecret(name, environ, env_files):
+    """orbital._env precedence for a non-secret key."""
+    if environ.get(name):
+        return environ[name]
+    value = _first_exact_value(name, env_files)
+    return value if value is not None else ""
+
+
+def _resolve_present(name, environ, env_files):
+    """Effective presence of a secret key, names-only: True iff
+    orbital._env(name) would return a non-empty value. The value
+    itself is never stored, returned, or printed.
+    """
+    if environ.get(name):
+        return True
+    value = _first_exact_value(name, env_files)
+    return bool(value)
+
+
+def _bootstrap_key_seen(environ, env_files):
+    """Bootstrap hygiene warning only: the key name sitting in the
+    process env or any env file in any form (exact, leading
+    whitespace, or export) is worth removing after install, even
+    when the runtime resolver would ignore that form. Name only;
+    the value is never evaluated.
+    """
+    if BOOTSTRAP_KEY in environ:
+        return True
+    for path in env_files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    text = line.lstrip()
+                    if text.startswith("export "):
+                        text = text[len("export "):].lstrip()
+                    if text.startswith(BOOTSTRAP_KEY + "="):
+                        return True
+        except OSError:
+            continue
+    return False
 
 
 def _check(name, status, detail):
@@ -96,6 +192,11 @@ def _mock_refuse(*_args, **_kwargs):
 
 def _approval_dry_run(now):
     """Mock approval through the real validator; nothing persisted."""
+    orbital = _get_orbital()
+    if orbital is None:
+        return _check("approval_dry_run", "fail",
+                      "orbital validators unavailable (import %s)"
+                      % _orbital_cache.get("error", "error"))
     sha = "a" * 40
     feed = {
         "collected_at": now, "pr_total": 1,
@@ -214,8 +315,10 @@ def run_preflight(env, present_keys, base=BASE, env_files=None, now=None):
         checks.append(_check("runtime_files", "pass",
                              "orbital.py + hub.py + pi_adapter.py present"))
 
-    port_raw = env.get("ORBITAL_PORT", "")
-    if not port_raw:
+    # None = unset (server default); ""/malformed would crash the
+    # server's int(ORBITAL_PORT) at import, so both fail here.
+    port_raw = env.get("ORBITAL_PORT")
+    if port_raw is None:
         checks.append(_check("port_config", "pass",
                              "ORBITAL_PORT unset; server default applies "
                              "(no bind attempted)"))
@@ -230,6 +333,16 @@ def run_preflight(env, present_keys, base=BASE, env_files=None, now=None):
             "ORBITAL_PORT is a valid port number (no bind attempted)"
             if valid else "ORBITAL_PORT is not a valid port number"))
 
+    orbital = _get_orbital()
+    if orbital is None:
+        checks.append(_check(
+            "node_registry_mock", "fail",
+            "orbital validators unavailable (import %s)"
+            % _orbital_cache.get("error", "error")))
+        checks.append(_approval_dry_run(now))
+        return {"ok": False,
+                "executor": "ON" if executor_raw == "1" else "OFF",
+                "mode": "preflight-mock", "checks": checks}
     nodes, err = orbital.parse_nodes(env.get("ORBITAL_NODES", ""))
     if err:
         checks.append(_check("node_registry_mock", "fail",
@@ -257,32 +370,34 @@ def run_preflight(env, present_keys, base=BASE, env_files=None, now=None):
             "mode": "preflight-mock", "checks": checks}
 
 
-def collect_config(base):
-    """Effective config the way orbital._env resolves it: process env
-    (non-empty) wins over base/orbital.env, then /etc/orbital.env.
-    ORBITAL_PORT is process-env only, matching the server.
-    """
-    env_files = [os.path.join(base, "orbital.env"), "/etc/orbital.env"]
-    present, file_values = set(), {}
-    for path in env_files:
-        if not os.path.exists(path):
-            continue
-        keys, values = scan_env_file(path)
-        present |= keys
-        for k, v in values.items():
-            file_values.setdefault(k, v)
-    # Bootstrap: key-name presence only; short-circuit keeps its
-    # value from ever being evaluated here.
-    present |= {k for k in os.environ
-                if k == BOOTSTRAP_KEY or os.environ.get(k)}
-    env = {}
-    for key in NONSECRET_KEYS:
-        if key == "ORBITAL_PORT":
-            env[key] = os.environ.get(key, "")
-        else:
-            env[key] = os.environ.get(key) or file_values.get(key, "")
-    return env, present, env_files
+def collect_config(base, env_files=None, environ=None):
+    """Effective config exactly as orbital._env resolves it.
 
+    Non-empty process env wins; otherwise the first exact ``NAME=``
+    line across base/orbital.env then /etc/orbital.env, empty first
+    value included (later files/occurrences are not consulted, and
+    leading-whitespace/export forms do not exist for the server).
+    Required secret keys resolve to presence booleans only; the
+    bootstrap key is a name-only hygiene warning. ORBITAL_PORT is
+    process-env only, matching the server: None when unset, the raw
+    string (possibly empty/malformed) when set.
+    """
+    if env_files is None:
+        env_files = [os.path.join(base, "orbital.env"), "/etc/orbital.env"]
+    if environ is None:
+        environ = os.environ
+    present = {k for k in REQUIRED_KEYS
+               if _resolve_present(k, environ, env_files)}
+    if _bootstrap_key_seen(environ, env_files):
+        present.add(BOOTSTRAP_KEY)
+    env = {
+        "ORBITAL_EXECUTOR": _resolve_nonsecret(
+            "ORBITAL_EXECUTOR", environ, env_files),
+        "ORBITAL_NODES": _resolve_nonsecret(
+            "ORBITAL_NODES", environ, env_files),
+        "ORBITAL_PORT": environ.get("ORBITAL_PORT"),
+    }
+    return env, present, env_files
 
 def main(argv=None):
     p = argparse.ArgumentParser(
