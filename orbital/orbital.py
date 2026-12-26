@@ -947,7 +947,7 @@ def mcp_projection():
                     mgr = LazyMcpManager()
             _lazy_mcp = (mgr, err)
         mgr, err = _lazy_mcp
-    mgr.reap_idle()
+    # Read path never reaps; housekeeping is explicit tick() by owner.
     out = mgr.status()
     out["executor"] = EXECUTOR_STATE
     if err:

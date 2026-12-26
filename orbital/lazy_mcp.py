@@ -39,7 +39,7 @@ def _rss_bytes(pid):
 class _Server:
     __slots__ = ("name", "argv", "idle_timeout", "lock", "proc", "state",
                  "started_at", "last_used", "spawn_count", "failures",
-                 "backoff_until", "last_error")
+                 "backoff_until", "last_error", "active")
 
     def __init__(self, name, argv, idle_timeout):
         self.name = name
@@ -54,16 +54,19 @@ class _Server:
         self.failures = 0
         self.backoff_until = 0.0
         self.last_error = None
+        self.active = 0
 
 
 class LazyMcpManager:
     def __init__(self, clock=time.monotonic, popen=subprocess.Popen,
-                 backoff_base=1.0, backoff_cap=60.0, term_grace=3.0):
+                 backoff_base=1.0, backoff_cap=60.0, term_grace=3.0,
+                 killpg=os.killpg):
         self._clock = clock
         self._popen = popen
         self._backoff_base = backoff_base
         self._backoff_cap = backoff_cap
         self._term_grace = term_grace
+        self._killpg = killpg
         self._servers = {}
         self._mu = threading.Lock()
 
@@ -99,9 +102,11 @@ class LazyMcpManager:
             if self._alive(srv):
                 srv.last_used = now
                 return srv.proc
-            if srv.proc is not None:  # died since last use: honest state
-                srv.proc = None
-                srv.state = "stopped"
+            if srv.proc is not None:  # leader died; group may live on
+                if not self._terminate(srv):
+                    raise LazyMcpError(
+                        f"MCP server {name} cleanup unproven",
+                        retry_after=self._backoff_base)
                 srv.last_error = "process exited"
             if now < srv.backoff_until:
                 raise LazyMcpError(
@@ -136,13 +141,49 @@ class LazyMcpManager:
             if self._alive(srv):
                 srv.last_used = self._clock()
 
+    def acquire(self, name):
+        """Active-use lease: reap never kills a server in use, however
+        long the operation runs. Release refreshes the idle clock."""
+        import contextlib
+        srv = self._get(name)
+
+        @contextlib.contextmanager
+        def lease():
+            proc = self.ensure_started(name)
+            with srv.lock:
+                srv.active += 1
+            try:
+                yield proc
+            finally:
+                with srv.lock:
+                    srv.active -= 1
+                    if self._alive(srv):
+                        srv.last_used = self._clock()
+        return lease()
+
+    def tick(self):
+        """Explicit lifecycle housekeeping (owned worker calls this;
+        read paths never reap)."""
+        return self.reap_idle()
+
+    def _group_alive(self, pid):
+        try:
+            self._killpg(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
     def _terminate(self, srv):
+        """Kill whole process group; ownership kept until cleanup proven.
+        Returns True only when leader and group are gone."""
         proc = srv.proc
-        srv.proc = None
-        srv.state = "stopped"
-        srv.started_at = None
         if proc is None:
-            return
+            srv.state = "stopped"
+            return True
         for pipe in (getattr(proc, "stdin", None),
                      getattr(proc, "stdout", None)):
             try:
@@ -150,29 +191,38 @@ class LazyMcpManager:
                     pipe.close()
             except OSError:
                 pass
-        if proc.poll() is not None:
-            return
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=self._term_grace)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (OSError, ProcessLookupError):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if proc.poll() is None or self._group_alive(proc.pid):
                 try:
-                    proc.kill()
-                except OSError:
-                    pass
+                    self._killpg(proc.pid, sig)
+                except (OSError, ProcessLookupError):
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate() if sig == signal.SIGTERM \
+                                else proc.kill()
+                        except OSError:
+                            pass
             try:
                 proc.wait(timeout=self._term_grace)
             except subprocess.TimeoutExpired:
-                pass
+                continue
+            if not self._group_alive(proc.pid):
+                srv.proc = None
+                srv.state = "stopped"
+                srv.started_at = None
+                return True
+            # Leader gone but helpers remain: brief settle, then escalate.
+            deadline = time.monotonic() + self._term_grace
+            while time.monotonic() < deadline:
+                if not self._group_alive(proc.pid):
+                    srv.proc = None
+                    srv.state = "stopped"
+                    srv.started_at = None
+                    return True
+                time.sleep(0.02)
+        srv.state = "failed"
+        srv.last_error = "cleanup unproven: process group still alive"
+        return False
 
     def stop(self, name):
         srv = self._get(name)
@@ -189,10 +239,11 @@ class LazyMcpManager:
             if srv.idle_timeout is None:
                 continue
             with srv.lock:
-                if (self._alive(srv) and srv.last_used is not None
+                if (srv.active == 0 and srv.proc is not None
+                        and srv.last_used is not None
                         and now - srv.last_used >= srv.idle_timeout):
-                    self._terminate(srv)
-                    reaped.append(srv.name)
+                    if self._terminate(srv):
+                        reaped.append(srv.name)
         return reaped
 
     def stop_all(self):
@@ -213,7 +264,8 @@ class LazyMcpManager:
                 alive = self._alive(srv)
                 state = srv.state
                 if srv.proc is not None and not alive:
-                    state = "stopped"
+                    state = ("stopping" if self._group_alive(srv.proc.pid)
+                             else "stopped")
                 out.append({
                     "name": srv.name,
                     "state": state,
@@ -227,7 +279,7 @@ class LazyMcpManager:
                     "rss_bytes": _rss_bytes(srv.proc.pid) if alive else None,
                     "backoff_seconds": (round(srv.backoff_until - now, 1)
                                         if now < srv.backoff_until else 0),
-                    "last_error": srv.last_error,
+                    "last_error": srv.last_error, "active": srv.active,
                 })
         return {"servers": out,
                 "running": sum(1 for s in out if s["state"] == "running")}

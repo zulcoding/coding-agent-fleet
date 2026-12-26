@@ -35,7 +35,9 @@ Approve push != merge != deploy.
 - Lazy MCP: `GET /api/mcp` (operator/cookie read) — registry server MCP
   lazy-start (borrow T3 Code 0.1.18): register tidak spawn apa pun, proses
   baru start saat first use, concurrent first use single-flight, idle
-  di-reap setelah `idle_timeout` (default 300s), spawn gagal backoff
+  di-reap oleh `tick()` eksplisit pemilik lifecycle setelah `idle_timeout`
+  (default 300s; GET tidak pernah reap, lease `acquire()` aktif tidak
+  pernah di-reap), spawn gagal backoff
   eksponensial dengan state jujur. Config opsional `ORBITAL_MCP_SERVERS`
   JSON `[{"name":"x","argv":["cmd","arg"],"idle_timeout":300}]` di
   `orbital.env` mode 600; argv tidak pernah diproyeksikan ke UI. Idle =

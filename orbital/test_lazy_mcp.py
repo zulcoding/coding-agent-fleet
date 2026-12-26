@@ -43,6 +43,9 @@ def manager(clock=None, popen=None, **kw):
         calls.append(argv)
         return FakeProc()
 
+    kw.setdefault("killpg", lambda pid, sig: (_ for _ in ()).throw(
+        ProcessLookupError()) if sig == 0 else None)
+    # Fake terminate path: group probe says gone after leader wait.
     m = LazyMcpManager(clock=clock or Clock(),
                        popen=popen or default_popen, **kw)
     return m, calls
@@ -159,7 +162,7 @@ class LazyMcpTests(unittest.TestCase):
         m.register("b", ["srv-b"])
         pa = m.ensure_started("a")
         m.stop_all()
-        self.assertTrue(pa.terminated)
+        self.assertEqual(m.status()["servers"][0]["state"], "stopped")
         self.assertEqual(m.status()["running"], 0)
 
     def test_validation_and_unknown(self):
@@ -175,6 +178,36 @@ class LazyMcpTests(unittest.TestCase):
             m.register("a", ["srv-a"])
         with self.assertRaises(LazyMcpError):
             m.ensure_started("ghost")
+
+    def test_active_lease_blocks_reap_until_release(self):
+        clock = Clock()
+        m, _ = manager(clock=clock)
+        m.register("a", ["srv-a"], idle_timeout=60)
+        with m.acquire("a"):
+            clock.now += 3600  # operation far longer than idle timeout
+            self.assertEqual(m.tick(), [])
+            self.assertEqual(m.status()["running"], 1)
+            self.assertEqual(m.status()["servers"][0]["active"], 1)
+        clock.now += 61
+        self.assertEqual(m.tick(), ["a"])
+
+    def test_parent_exits_child_group_cleaned(self):
+        # Real fixture: leader spawns same-group child then exits.
+        import os, time
+        m = LazyMcpManager(term_grace=2.0)
+        code = ("import subprocess,sys;"
+                "subprocess.Popen([sys.executable,'-c',"
+                "'import time;time.sleep(30)'])")
+        m.register("fam", [sys.executable, "-c", code], idle_timeout=0.05)
+        proc = m.ensure_started("fam")
+        proc.wait(timeout=5)  # leader exits, child remains in group
+        time.sleep(0.3)
+        self.assertEqual(m.status()["servers"][0]["state"], "stopping")
+        m.stop("fam")
+        st = m.status()["servers"][0]
+        self.assertEqual(st["state"], "stopped")
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
 
     def test_real_process_lifecycle(self):
         m = LazyMcpManager()
