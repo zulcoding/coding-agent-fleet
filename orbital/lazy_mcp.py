@@ -1,0 +1,233 @@
+"""Lazy MCP server lifecycle for ORBITAL (T3 Code 0.1.18 lazy-start borrow).
+
+Registering a server spawns nothing. The child process starts on first
+``ensure_started()`` only, concurrent first use is single-flight, idle
+servers are reaped, and spawn failures back off exponentially with honest
+state. This module never enables the executor and has no autostart path:
+import and registration are side-effect free, so idle memory stays at zero
+child processes until real use.
+
+Tray/background persistence: ORBITAL runs headless under systemd on Oracle,
+so there is no tray. Background persistence is the systemd unit itself; on
+restart every MCP server returns to ``stopped`` and lazy-starts again on
+first use, which is the desired idle state.
+"""
+import os
+import signal
+import subprocess
+import threading
+import time
+
+
+class LazyMcpError(Exception):
+    def __init__(self, msg, retry_after=None):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+def _rss_bytes(pid):
+    try:
+        with open(f"/proc/{int(pid)}/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class _Server:
+    __slots__ = ("name", "argv", "idle_timeout", "lock", "proc", "state",
+                 "started_at", "last_used", "spawn_count", "failures",
+                 "backoff_until", "last_error")
+
+    def __init__(self, name, argv, idle_timeout):
+        self.name = name
+        self.argv = argv
+        self.idle_timeout = idle_timeout
+        self.lock = threading.Lock()
+        self.proc = None
+        self.state = "stopped"  # stopped|running|failed
+        self.started_at = None
+        self.last_used = None
+        self.spawn_count = 0
+        self.failures = 0
+        self.backoff_until = 0.0
+        self.last_error = None
+
+
+class LazyMcpManager:
+    def __init__(self, clock=time.monotonic, popen=subprocess.Popen,
+                 backoff_base=1.0, backoff_cap=60.0, term_grace=3.0):
+        self._clock = clock
+        self._popen = popen
+        self._backoff_base = backoff_base
+        self._backoff_cap = backoff_cap
+        self._term_grace = term_grace
+        self._servers = {}
+        self._mu = threading.Lock()
+
+    def register(self, name, argv, idle_timeout=300.0):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name required")
+        if (not isinstance(argv, (list, tuple)) or not argv
+                or not all(isinstance(a, str) and a for a in argv)):
+            raise ValueError("argv must be a non-empty list of strings")
+        if idle_timeout is not None and idle_timeout <= 0:
+            raise ValueError("idle_timeout must be positive or None")
+        with self._mu:
+            if name in self._servers:
+                raise ValueError(f"duplicate MCP server: {name}")
+            self._servers[name] = _Server(name, list(argv), idle_timeout)
+        return name
+
+    def _get(self, name):
+        with self._mu:
+            srv = self._servers.get(name)
+        if srv is None:
+            raise LazyMcpError(f"unknown MCP server: {name}")
+        return srv
+
+    def _alive(self, srv):
+        return srv.proc is not None and srv.proc.poll() is None
+
+    def ensure_started(self, name):
+        """First use spawns; later use reuses. Returns the child process."""
+        srv = self._get(name)
+        with srv.lock:  # single-flight: concurrent first use spawns once
+            now = self._clock()
+            if self._alive(srv):
+                srv.last_used = now
+                return srv.proc
+            if srv.proc is not None:  # died since last use: honest state
+                srv.proc = None
+                srv.state = "stopped"
+                srv.last_error = "process exited"
+            if now < srv.backoff_until:
+                raise LazyMcpError(
+                    f"MCP server {name} in spawn backoff",
+                    retry_after=srv.backoff_until - now)
+            try:
+                proc = self._popen(
+                    srv.argv, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+            except OSError as exc:
+                srv.failures += 1
+                srv.state = "failed"
+                srv.last_error = f"spawn failed: {exc.__class__.__name__}"
+                delay = min(self._backoff_cap,
+                            self._backoff_base * (2 ** (srv.failures - 1)))
+                srv.backoff_until = now + delay
+                raise LazyMcpError(srv.last_error, retry_after=delay)
+            srv.proc = proc
+            srv.state = "running"
+            srv.started_at = now
+            srv.last_used = now
+            srv.spawn_count += 1
+            srv.failures = 0
+            srv.backoff_until = 0.0
+            srv.last_error = None
+            return proc
+
+    def touch(self, name):
+        srv = self._get(name)
+        with srv.lock:
+            if self._alive(srv):
+                srv.last_used = self._clock()
+
+    def _terminate(self, srv):
+        proc = srv.proc
+        srv.proc = None
+        srv.state = "stopped"
+        srv.started_at = None
+        if proc is None:
+            return
+        for pipe in (getattr(proc, "stdin", None),
+                     getattr(proc, "stdout", None)):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=self._term_grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=self._term_grace)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def stop(self, name):
+        srv = self._get(name)
+        with srv.lock:
+            self._terminate(srv)
+
+    def reap_idle(self):
+        """Stop servers idle past their timeout. Returns reaped names."""
+        now = self._clock()
+        reaped = []
+        with self._mu:
+            servers = list(self._servers.values())
+        for srv in servers:
+            if srv.idle_timeout is None:
+                continue
+            with srv.lock:
+                if (self._alive(srv) and srv.last_used is not None
+                        and now - srv.last_used >= srv.idle_timeout):
+                    self._terminate(srv)
+                    reaped.append(srv.name)
+        return reaped
+
+    def stop_all(self):
+        with self._mu:
+            servers = list(self._servers.values())
+        for srv in servers:
+            with srv.lock:
+                self._terminate(srv)
+
+    def status(self):
+        """Names/state only — argv and env are never projected."""
+        now = self._clock()
+        out = []
+        with self._mu:
+            servers = list(self._servers.values())
+        for srv in servers:
+            with srv.lock:
+                alive = self._alive(srv)
+                state = srv.state
+                if srv.proc is not None and not alive:
+                    state = "stopped"
+                out.append({
+                    "name": srv.name,
+                    "state": state,
+                    "pid": srv.proc.pid if alive else None,
+                    "spawn_count": srv.spawn_count,
+                    "failures": srv.failures,
+                    "idle_seconds": (round(now - srv.last_used, 1)
+                                     if alive and srv.last_used is not None
+                                     else None),
+                    "idle_timeout": srv.idle_timeout,
+                    "rss_bytes": _rss_bytes(srv.proc.pid) if alive else None,
+                    "backoff_seconds": (round(srv.backoff_until - now, 1)
+                                        if now < srv.backoff_until else 0),
+                    "last_error": srv.last_error,
+                })
+        return {"servers": out,
+                "running": sum(1 for s in out if s["state"] == "running")}

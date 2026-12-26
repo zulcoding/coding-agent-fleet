@@ -32,6 +32,16 @@ Approve push != merge != deploy.
   neutral/skipped saja = `pending` (bukan pass), pass butuh >=1 SUCCESS exact-head.
 - Skor review hanya dari `scores.json` key `owner/repo#PR@<full-sha>`.
 
+- Lazy MCP: `GET /api/mcp` (operator/cookie read) — registry server MCP
+  lazy-start (borrow T3 Code 0.1.18): register tidak spawn apa pun, proses
+  baru start saat first use, concurrent first use single-flight, idle
+  di-reap setelah `idle_timeout` (default 300s), spawn gagal backoff
+  eksponensial dengan state jujur. Config opsional `ORBITAL_MCP_SERVERS`
+  JSON `[{"name":"x","argv":["cmd","arg"],"idle_timeout":300}]` di
+  `orbital.env` mode 600; argv tidak pernah diproyeksikan ke UI. Idle =
+  nol proses anak. Tray tidak ada (headless systemd); background
+  persistence = unit systemd, restart mengembalikan semua server ke
+  `stopped` lalu lazy-start lagi. Executor tetap OFF, ini bukan aktivasi.
 - ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only
   VM + Oracle + laptop; terdaftar bukan aktivasi, executor tetap OFF.
   Default tiga node tanpa probe remote; override via `ORBITAL_NODES` JSON

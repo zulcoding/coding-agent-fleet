@@ -924,6 +924,36 @@ def _probe_node(node, connect=None, http_get=None, timeout=2.0):
 _nodes_cache = {"at": 0, "value": None, "last_seen": {}}
 _nodes_lock = threading.Lock()
 
+_lazy_mcp = None
+_lazy_mcp_lock = threading.Lock()
+
+def mcp_projection():
+    """Lazy MCP registry status (read-only). Registering spawns nothing;
+    a server starts on first use only. argv/env never projected."""
+    global _lazy_mcp
+    with _lazy_mcp_lock:
+        if _lazy_mcp is None:
+            from lazy_mcp import LazyMcpManager
+            mgr = LazyMcpManager()
+            err = None
+            raw = _env("ORBITAL_MCP_SERVERS")
+            if raw:
+                try:
+                    for entry in json.loads(raw):
+                        mgr.register(entry["name"], entry["argv"],
+                                     entry.get("idle_timeout", 300))
+                except Exception:
+                    err = "ORBITAL_MCP_SERVERS invalid"
+                    mgr = LazyMcpManager()
+            _lazy_mcp = (mgr, err)
+        mgr, err = _lazy_mcp
+    mgr.reap_idle()
+    out = mgr.status()
+    out["executor"] = EXECUTOR_STATE
+    if err:
+        out["error"] = err
+    return out
+
 def nodes_projection(now=None, probe_fn=None, sessions=None):
     """Node cards: registry + cached probe (30s) + bound ACP sessions.
     Sessions without a node_id are reported as unbound, never guessed
@@ -2163,6 +2193,10 @@ class H(BaseHTTPRequestHandler):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
             self.sendb(200, json.dumps(nodes_projection()))
+        elif path == "/api/mcp":
+            if not self._operator_read():
+                return self.sendb(401, '{"error":"operator auth required"}')
+            self.sendb(200, json.dumps(mcp_projection()))
         elif path in ("/api/status", "/api/feed", "/api/queue", "/api/mailbox", "/api/acp"):
             if not self._operator_read():
                 return self.sendb(401, '{"error":"operator auth required"}')
