@@ -40,8 +40,8 @@ Approve push != merge != deploy.
   pernah di-reap), spawn gagal backoff
   eksponensial dengan state jujur. Config opsional `ORBITAL_MCP_SERVERS`
   JSON `[{"name":"x","argv":["cmd","arg"],"idle_timeout":300}]` di
-  `orbital.env` mode 600; argv tidak pernah diproyeksikan ke UI. Idle =
-  nol proses anak. Tray tidak ada (headless systemd); background
+  `orbital.env` mode 600; argv tidak pernah diproyeksikan ke UI. Nol proses anak hanya setelah reap
+  berhasil, bukan otomatis. Tray tidak ada (headless systemd); background
   persistence = unit systemd, restart mengembalikan semua server ke
   `stopped` lalu lazy-start lagi. Executor tetap OFF, ini bukan aktivasi.
 - ACP nodes: `GET /api/nodes` (operator/cookie read) — registry read-only

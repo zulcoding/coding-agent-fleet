@@ -98,6 +98,9 @@ class LazyMcpManager:
         """First use spawns; later use reuses. Returns the child process."""
         srv = self._get(name)
         with srv.lock:  # single-flight: concurrent first use spawns once
+            return self._ensure_started_locked(srv, name)
+
+    def _ensure_started_locked(self, srv, name):
             now = self._clock()
             if self._alive(srv):
                 srv.last_used = now
@@ -149,9 +152,15 @@ class LazyMcpManager:
 
         @contextlib.contextmanager
         def lease():
-            proc = self.ensure_started(name)
+            # Spawn/reuse + active reservation in ONE lock transaction:
+            # no tick can reap between start and reservation.
             with srv.lock:
                 srv.active += 1
+                try:
+                    proc = self._ensure_started_locked(srv, name)
+                except BaseException:
+                    srv.active -= 1  # rollback reservation on failure
+                    raise
             try:
                 yield proc
             finally:

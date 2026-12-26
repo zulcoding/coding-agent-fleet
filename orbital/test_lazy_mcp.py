@@ -191,6 +191,40 @@ class LazyMcpTests(unittest.TestCase):
         clock.now += 61
         self.assertEqual(m.tick(), ["a"])
 
+    def test_lease_reservation_atomic_vs_tick(self):
+        # Tick racing lease entry can never reap the leased generation:
+        # reservation+spawn are one lock transaction.
+        import time as _t
+        clock = Clock()
+        m, _ = manager(clock=clock)
+        m.register("a", ["srv-a"], idle_timeout=0.05)
+        for _ in range(50):
+            clock.now += 100  # far past idle timeout before each lease
+            stop = threading.Event()
+            def ticker():
+                while not stop.is_set():
+                    m.tick()
+            t = threading.Thread(target=ticker); t.start()
+            try:
+                with m.acquire("a") as proc:
+                    self.assertIsNone(proc.poll())
+                    self.assertEqual(
+                        m.status()["servers"][0]["active"], 1)
+            finally:
+                stop.set(); t.join(5)
+            clock.now += 100
+            self.assertEqual(m.tick(), ["a"])  # reap only after release
+
+    def test_lease_rollback_on_spawn_failure(self):
+        def boom(argv, **kw):
+            raise FileNotFoundError("nope")
+        m, _ = manager(popen=boom)
+        m.register("a", ["srv-a"])
+        with self.assertRaises(LazyMcpError):
+            with m.acquire("a"):
+                pass
+        self.assertEqual(m.status()["servers"][0]["active"], 0)
+
     def test_parent_exits_child_group_cleaned(self):
         # Real fixture: leader spawns same-group child then exits.
         import os, time
