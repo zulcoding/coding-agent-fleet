@@ -1,8 +1,12 @@
 """Machine identity is display metadata, never a new action or auth path."""
 from contextlib import ExitStack
+import hashlib
 from http.server import ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -116,14 +120,197 @@ class MachineIdentityTest(unittest.TestCase):
         self.assertEqual(len(orbital._decision_records()), 1)
         self.publish(node_id={"node": "laptop"}, expected=400)
 
+    def test_pre_pr_receipts_preserved_without_binding_to_a_current_pr(self):
+        self.publish()
+        old_tuple = {k: v for k, v in self.dec.items() if k not in ("decision", "pr")}
+        records = []
+        for identity in (dict(old_tuple, decision="reject"), old_tuple):
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            records.append({**old_tuple, "dedupe": digest, "id": digest[:16], "decision": "reject",
+                            "ts": self.now, "operator": "operator", "executed": False})
+        orbital.atomic_write(orbital.DECISIONS, records)
+        _, feed = self.request("/api/feed", headers=self.op)
+        self.assertNotIn("receipt_unavailable", feed["approval"])
+        self.assertNotIn("receipt", feed["approval"])
+        self.assertEqual(self.request("/api/decision", self.dec, self.op)[0], 200)
+        self.assertEqual(orbital._decision_records()[:-1], records)
+
+    def test_conflicting_pre_pr_records_with_distinct_digests_fail_closed(self):
+        self.publish()
+        old_tuple = {k: v for k, v in self.dec.items() if k not in ("decision", "pr")}
+        records = []
+        for decision, identity in (("approve", dict(old_tuple, decision="approve")),
+                                   ("reject", old_tuple)):
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            records.append({**old_tuple, "decision": decision, "dedupe": digest, "id": digest[:16],
+                            "ts": self.now, "operator": "operator", "executed": False})
+        orbital.atomic_write(orbital.DECISIONS, records)
+        self.assert_store_unavailable(self.dec)
+
+    def assert_store_unavailable(self, decision):
+        store = Path(orbital.DECISIONS)
+        before = store.read_bytes()
+        status, feed = self.request("/api/feed", headers=self.op)
+        self.assertEqual(status, 200)
+        self.assertTrue(feed["approval"]["receipt_unavailable"])
+        self.assertNotIn("receipt", feed["approval"])
+        status, body = self.request("/api/decision", decision, self.op)
+        self.assertEqual(status, 500)
+        self.assertTrue(body["receipt_unavailable"])
+        self.assertNotIn("id", body)
+        self.assertEqual(store.read_bytes(), before)
+
     def test_unreadable_decision_store_does_not_overwrite_receipts(self):
         self.publish()
-        orbital.atomic_write(orbital.DECISIONS, {"bad": "shape"})
-        _, feed = self.request("/api/feed", headers=self.op)
-        self.assertTrue(feed["approval"]["receipt_unavailable"])
-        self.assertEqual(self.request("/api/decision", self.dec, self.op)[0], 500)
-        with open(orbital.DECISIONS) as f:
-            self.assertEqual(json.load(f), {"bad": "shape"})
+        for corrupt in (b'{"bad": "shape"}', b'[{', b'\xff'):
+            with self.subTest(corrupt=corrupt):
+                Path(orbital.DECISIONS).write_bytes(corrupt)
+                self.assert_store_unavailable(self.dec)
+
+    def test_corrupt_record_blocks_conflicting_decision_and_hides_receipts(self):
+        self.publish(node_id="laptop")
+        approve = dict(self.dec, node_id="laptop")
+        self.assertEqual(self.request("/api/decision", dict(approve, deletions=True), self.op)[0], 409)
+        self.assertEqual(self.request("/api/decision", approve, self.op)[0], 200)
+        rec, = orbital._decision_records()
+        invalid_tuple = dict(approve, additions=True)
+        fields = {k: v for k, v in invalid_tuple.items() if k not in ("decision", "node_id")}
+        digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        cases = {
+            "truncated digest": [dict(rec, dedupe=rec["dedupe"][:-1])],
+            "wrong canonical-length digest": [dict(rec, dedupe="0" * 64, id="0" * 16)],
+            "wrong receipt id": [dict(rec, id="0" * 16)],
+            "changed tuple": [dict(rec, sha="b" * 40)],
+            "malformed tuple with matching digest": [dict(rec, additions=True, dedupe=digest, id=digest[:16])],
+            "unexpected execution claim": [dict(rec, executed=True)],
+            "work node mismatch": [dict(rec, node_id="oracle")],
+            "missing work path": [{k: v for k, v in rec.items() if k != "machine_path"}],
+            "conflicting duplicate": [rec, dict(rec, decision="reject")],
+        }
+        reject = dict(approve, decision="reject")
+        for case, records in cases.items():
+            with self.subTest(case=case):
+                orbital.atomic_write(orbital.DECISIONS, records)
+                self.assert_store_unavailable(reject)
+        # Repeated JSON keys must not allow the parser to hide a contradiction.
+        Path(orbital.DECISIONS).write_text('[{"decision":"reject",' + json.dumps(rec)[1:] + ']')
+        self.assert_store_unavailable(reject)
+
+    def run_approval_ui(self, inputs, assertions):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        html = orbital.HTML
+
+        def js(start, end):
+            return html[html.index(start):html.index(end)]
+
+        script = """
+const assert=require('node:assert/strict');
+const inputs=JSON.parse(process.argv[1]);
+const els=new Map();
+const $=id=>{if(id==='jumpApproval')return null;
+ if(!els.has(id))els.set(id,{classList:{toggle(){}},setAttribute(){}});
+ return els.get(id)};
+let postCount=0,postResult;
+const authFetch=async()=>{postCount++;return postResult};
+""" + js("let approval=null", "const opTok=") + js("const esc=", "const stHtml=") + js(
+            "function selProject", "function renderProjects") + js("function approvalMatches", "const qIcon=") + js(
+            "function renderDecisionList", "async function loadQueue") + js("async function decide", "$('approveBtn').onclick") + """
+const show=feed=>{feedCache=feed;approval=feed.approval;renderApproval();renderDecisionList()};
+""" + assertions
+        result = subprocess.run([node, "-e", script, json.dumps(inputs)], capture_output=True,
+                                text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def current_feed(self):
+        status, feed = self.request("/api/feed", headers=self.op)
+        self.assertEqual(status, 200)
+        feed["projects"] = [self.dec]
+        return feed
+
+    def test_collapsed_receipt_distinguishes_original_work_machine_after_rebind(self):
+        self.publish(node_id="laptop")
+        initial = self.current_feed()
+        status, receipt = self.request("/api/decision", dict(self.dec, node_id="laptop"), self.op)
+        self.assertEqual(status, 200)
+        self.publish(node_id="oracle")
+        rebound = self.current_feed()
+        self.assertEqual(rebound["approval"]["receipt"], receipt)
+        self.assertEqual(self.request("/api/decision", dict(self.dec, node_id="oracle"), self.op),
+                         (200, {**receipt, "deduped": True}))
+        # Receipt and current path are actual markup outside the hidden details.
+        card = orbital.HTML.split('id="approvalCard"', 1)[1].split('id="approvalDetails"', 1)[0]
+        for visible in ("approvalMachinePath", "decisionMachinePath", "decisionState"):
+            self.assertIn(f'id="{visible}"', card)
+        self.run_approval_ui([initial, rebound, receipt], """
+(async()=>{
+ const [initial,rebound,receipt]=inputs;
+ show(initial);
+ approvalUserToggled=true;setApprovalOpen(false);
+ postResult={ok:true,json:async()=>receipt};
+ await decide('approve');
+ assert.match($('decisionState').textContent,/Approved \\(recorded\\)/);
+ show(rebound);
+ assert.equal($('approvalDetails').hidden,true);
+ assert.match($('approvalMachinePath').innerHTML,/Binding approval saat ini.*Work machine<\\/dt><dd>Oracle/);
+ assert.match($('decisionMachinePath').innerHTML,/Identitas saat keputusan dicatat.*Work machine<\\/dt><dd>Laptop/);
+ assert.match($('decisionMachinePath').innerHTML,/Binding work machine berubah/);
+ assert.match($('decisionState').textContent,new RegExp(receipt.id));
+ assert.equal($('approveBtn').disabled,true);
+ assert.equal($('rejectBtn').disabled,true);
+})();""")
+
+    def test_unreadable_projection_overrides_local_success_and_blocks_new_post(self):
+        self.publish(node_id="laptop")
+        initial = self.current_feed()
+        status, receipt = self.request("/api/decision", dict(self.dec, node_id="laptop"), self.op)
+        self.assertEqual(status, 200)
+        Path(orbital.DECISIONS).write_text("broken")
+        unavailable = self.current_feed()
+        self.assertTrue(unavailable["approval"]["receipt_unavailable"])
+        self.run_approval_ui([initial, unavailable, receipt], """
+(async()=>{
+ const [initial,unavailable,receipt]=inputs;
+ show(initial);
+ approvalUserToggled=true;setApprovalOpen(false);
+ postResult={ok:true,json:async()=>receipt};
+ await decide('approve');
+ assert.match($('decisionState').textContent,/Approved \\(recorded\\)/);
+ assert.match($('decisionList').innerHTML,/Approved/);
+ const offline=()=>{
+  assert.equal($('approveBtn').disabled,true);
+  assert.equal($('rejectBtn').disabled,true);
+  assert.equal($('decisionState').className,'st offline');
+  assert.match($('decisionState').textContent,/arsip keputusan tidak dapat dibaca/);
+  assert.equal($('decisionMachinePath').innerHTML,'');
+  assert.doesNotMatch($('approvalWarn').textContent,/tercatat/);
+  assert.match($('decisionList').innerHTML,/Arsip tidak terbaca/);
+  assert.doesNotMatch($('decisionList').innerHTML,/Approved|Pending/);
+ };
+ show(unavailable);offline();
+ show({...unavailable,state:'STALE'});offline();
+ await decide('reject');assert.equal(postCount,1);
+ // An in-flight response arriving after the unreadable projection must not
+ // overwrite it or re-enable the buttons (success or failure).
+ for(const ok of [true,false]){
+  show(initial);
+  let respond;
+  postResult=new Promise(resolve=>{respond=resolve});
+  const pending=decide('approve');
+  show(unavailable);offline();
+  respond({ok,status:ok?200:500,json:async()=>ok?receipt:{error:'store unavailable'}});
+  await pending;offline();
+ }
+ // The decision endpoint itself can also report an unreadable store before refresh.
+ show(initial);
+ postResult={ok:false,status:500,json:async()=>({receipt_unavailable:true})};
+ await decide('approve');offline();
+ // A subsequent verified feed can show the original receipt again.
+ show({...initial,approval:{...initial.approval,receipt}});
+ assert.match($('decisionState').textContent,/Approved \\(recorded\\)/);
+ assert.equal($('approveBtn').disabled,true);
+})();""")
 
     def test_session_permissions_and_acp_receipts_keep_separate_binding(self):
         permission = {"request_id": "r1", "tool": "tool", "summary": "Review",

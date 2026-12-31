@@ -225,6 +225,16 @@ def _item(d):
         o["url"] = u
     return o
 
+def _valid_decision_tuple(ap, *, with_pr=True):
+    return (isinstance(ap, dict)
+            and isinstance(ap.get("repo"), str) and REPO_RE.fullmatch(ap["repo"])
+            and _s(ap.get("branch"), 120) and bool(ap["branch"])
+            and isinstance(ap.get("sha"), str) and SHA_RE.fullmatch(ap["sha"])
+            and isinstance(ap.get("action"), str) and ap["action"] in ACTIONS
+            and all(type(ap.get(k)) is int and 0 <= ap[k] < 10**7
+                    for k in ("additions", "deletions"))
+            and (not with_pr or (type(ap.get("pr")) is int and 0 < ap["pr"] < 10**7)))
+
 def validate_feed(d, now=None):
     """Return cleaned feed or None. Strict schema; collected_at required."""
     now = int(now or time.time())
@@ -240,17 +250,10 @@ def validate_feed(d, now=None):
     if not isinstance(tr, list) or len(tr) > 30 or any(not _s(x, 1000) for x in tr): return None
     ap = d.get("approval")
     if ap is not None:
-        if not isinstance(ap, dict): return None
-        if not (isinstance(ap.get("repo"), str) and REPO_RE.match(ap["repo"])): return None
-        if not _s(ap.get("branch"), 120) or not ap["branch"]: return None
-        if not (isinstance(ap.get("sha"), str) and SHA_RE.match(ap["sha"])): return None
-        if ap.get("action") not in ACTIONS: return None
-        if not (isinstance(ap.get("additions"), int) and isinstance(ap.get("deletions"), int)
-                and 0 <= ap["additions"] < 10**7 and 0 <= ap["deletions"] < 10**7): return None
+        # New approvals require a verified PR number and the same tuple
+        # schema the persisted receipts are held to.
+        if not _valid_decision_tuple(ap): return None
         if "note" in ap and not _s(ap["note"], 500): return None
-        # PR identity is mandatory: a feed without a verified positive PR
-        # number carries no decidable approval (decisions disabled).
-        if not (type(ap.get("pr")) is int and 0 < ap["pr"] < 10**7): return None
         node_id = _session_node(ap)
         if ap.get("node_id") is not None and node_id is None: return None
         ap = {"repo": ap["repo"], "pr": ap["pr"], "branch": ap["branch"], "sha": ap["sha"],
@@ -936,23 +939,84 @@ def _recorded_machine_path(rec):
             result[key] = _machine_role("not_recorded", fallback_id)
     return result
 
-def _decision_identity(ap):
-    want = {k: ap[k] for k in ("repo", "pr", "branch", "sha", "action",
-                              "additions", "deletions")}
-    return want, hashlib.sha256(json.dumps(want, sort_keys=True).encode()).hexdigest()
+def _decision_digest(fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+def _decision_identity(ap, *, with_pr=True):
+    fields = ("repo", "branch", "sha", "action", "additions", "deletions")
+    want = {k: ap[k] for k in fields}
+    if with_pr:
+        want["pr"] = ap["pr"]
+    return want, _decision_digest(want)
+
+def _valid_decision_path(rec):
+    if "machine_path" not in rec and "node_id" not in rec:
+        return True  # pre-machine-identity receipt; never infer a binding
+    path = rec.get("machine_path")
+    if "node_id" not in rec or not isinstance(path, dict):
+        return False
+    # Compare the snapshot only to its own recorded binding, not the live
+    # feed or registry, which may have changed since the decision.
+    node_id = rec["node_id"]
+    if node_id is not None and _session_node(rec) is None:
+        return False
+    work = path.get("work")
+    if not isinstance(work, dict) or "node_id" not in work or work["node_id"] != node_id:
+        return False
+    if node_id is None:
+        return work == _machine_role("unbound")
+    if work.get("state") == "registered":
+        return all(_s(work.get(k), 80) and work[k] for k in ("label", "machine"))
+    return work == _machine_role("unregistered", node_id)
+
+def _decision_json_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate decision store field")
+    return obj
 
 def _decision_records():
     try:
         with open(DECISIONS) as f:
-            records = json.load(f)
+            records = json.load(f, object_pairs_hook=_decision_json_object)
     except FileNotFoundError:
         return []
-    if not isinstance(records, list) or any(
-            not isinstance(r, dict) or not _s(r.get("id"), 80)
-            or not _s(r.get("dedupe"), 64) or r.get("decision") not in ("approve", "reject")
-            for r in records):
+    if not isinstance(records, list):
         raise ValueError("corrupt decision store")
+    verdicts, seen_ids = {}, set()
+    for rec in records:
+        with_pr = isinstance(rec, dict) and "pr" in rec
+        if (not _valid_decision_tuple(rec, with_pr=with_pr)
+                or rec.get("decision") not in ("approve", "reject")
+                or rec.get("executed") is not False or not _valid_decision_path(rec)
+                or (not with_pr and ("node_id" in rec or "machine_path" in rec))):
+            raise ValueError("corrupt decision record")
+        want, key = _decision_identity(rec, with_pr=with_pr)
+        digest = rec.get("dedupe")
+        # Older receipts predate mandatory PR identity. Verify their original
+        # digest without re-keying or attributing them to today's approval.
+        legacy_key = _decision_digest({**want, "decision": rec["decision"]}) if not with_pr else None
+        if not isinstance(digest, str) or (digest != key and digest != legacy_key):
+            raise ValueError("corrupt decision digest")
+        if rec.get("id") != digest[:16]:
+            raise ValueError("corrupt decision receipt id")
+        if rec["id"] in seen_ids:
+            raise ValueError("duplicate decision receipt id")
+        if key in verdicts and verdicts[key] != rec["decision"]:
+            raise ValueError("contradictory decision receipts")
+        # Pre-PR writers used two digest formats in succession; both could
+        # legitimately have recorded the same verdict for one tuple.
+        verdicts[key] = rec["decision"]
+        seen_ids.add(rec["id"])
     return records
+
+def _find_decision(records, key):
+    for rec in records:
+        if rec["dedupe"] == key:
+            return rec
+        if rec["id"] == key[:16]:
+            raise ValueError("decision receipt id conflict")
+    return None
 
 def _decision_receipt(rec):
     return {"ok": True, "id": rec["id"], "decision": rec["decision"],
@@ -965,7 +1029,7 @@ def feed_projection():
         approval["machine_path"] = machine_path(approval.get("node_id"))
         _, key = _decision_identity(approval)
         try:
-            rec = next((r for r in _decision_records() if r.get("dedupe") == key), None)
+            rec = _find_decision(_decision_records(), key)
             if rec is not None:
                 approval["receipt"] = _decision_receipt(rec)
         except (OSError, ValueError, RecursionError):
@@ -1646,12 +1710,12 @@ body[data-view=nodes] .center{display:none}body[data-view=nodes] .inspector{disp
 <h3>Keputusan operator</h3><small class="mut" id="approvalSummary">Status approval belum termuat.</small></div>
 <button id="approvalToggle" aria-expanded="true" aria-controls="approvalDetails">Tutup</button></div>
 <div id="approvalMachinePath"></div>
+<p id="decisionState" class="st offline" role="status">○ Memuat status approval…</p>
+<div id="decisionMachinePath"></div>
 <div id="approvalDetails"><div id="approvalBody"><div class="empty"><b>Menunggu feed</b>Approval nyata tampil terikat repo, branch, full SHA, dan diff.</div></div>
 <p><small class="mut">Approve push ≠ merge ≠ deploy. Keputusan hanya tercatat di sini, tidak menjalankan apa pun. Executor tetap OFF.</small></p>
 <div class="actions"><button class="primary" id="approveBtn" disabled>✓ Approve (record)</button>
-<button class="danger" id="rejectBtn" disabled>× Reject (record)</button></div>
-<p id="decisionState" class="st offline" role="status">○ Memuat status approval…</p>
-<div id="decisionMachinePath"></div></div></div>
+<button class="danger" id="rejectBtn" disabled>× Reject (record)</button></div></div></div>
 <div class="composer"><label class="mut" for="acpText">Steer — antre turn berikutnya (bukan injeksi tengah turn)</label>
 <textarea id="acpText" rows="2" placeholder="Pesan follow-up untuk session terpilih…" disabled></textarea>
 <div class="actions"><input type="password" id="acpSendToken" placeholder="ACP send token (terpisah)" aria-label="ACP send token" disabled>
@@ -1747,7 +1811,10 @@ ${g.sha&&!scored?`<span class="gateNote" style="font-family:monospace">${esc(g.s
 function meter(label,val,max,unit,scale){const pct=max&&isFinite(val)?Math.max(0,Math.min(100,Math.round(val/max*100))):0;
 return `<div class="card"><div class="row"><span class="mut">${esc(label)}</span><b>${esc(val)} ${esc(unit)}</b></div><div class="meter"><i style="width:${pct}%"></i></div><span class="gateNote">${esc(scale||'')}</span></div>`}
 function approvalMatches(ap,p){return !!ap&&!!p&&Number.isInteger(ap.pr)&&ap.pr>0&&Number.isInteger(p.pr)&&p.pr>0&&ap.repo===p.repo&&ap.pr===p.pr&&ap.sha===p.sha}
-function approvalRecord(ap){const r=ap?.receipt;
+function approvalRecord(ap){
+// An unreadable store takes precedence over even a local POST receipt.
+if(!ap||ap.receipt_unavailable)return null;
+const r=ap.receipt;
 return r?{state:'done',v:r.decision,id:r.id,machine_path:r.machine_path}:decisions[approvalKey(ap)]}
 function receiptView(drec,can,reason){ // pure: class+text always derived from THIS approval key's saved state
 if(drec&&drec.state==='done')return{cls:'st '+(drec.v==='approve'?'passed':'failed'),text:(drec.v==='approve'?'✓ Approved (recorded)':'× Rejected (recorded)')+' · '+drec.id};
@@ -1755,19 +1822,21 @@ if(drec)return{cls:'st pending',text:'◷ Mencatat…'};
 if(!can)return{cls:'st offline',text:'○ Keputusan nonaktif: '+reason};
 return{cls:'st pending',text:'◷ Pending — cocok dengan thread terpilih'}}
 function renderApproval(){const f=feedCache;if(!f)return;const ap=approval,p=selProject();
-const match=approvalMatches(ap,p),fresh=f.state==='FRESH',can=!!ap&&fresh&&match&&!ap.receipt_unavailable;
-const drec=approvalRecord(ap),recorded=drec?.state==='done';
+const match=approvalMatches(ap,p),fresh=f.state==='FRESH',unavailable=ap?.receipt_unavailable;
+const can=!!ap&&fresh&&match&&!unavailable,drec=approvalRecord(ap),recorded=drec?.state==='done';
 $('approveBtn').disabled=$('rejectBtn').disabled=!can||!!drec;
 const warn=$('approvalWarn'),card=$('approvalCard');
 card.classList.toggle('idle',!can||recorded);
-warn.textContent=recorded?'Keputusan tercatat — record-only':can?'⚠ Approval required — record-only':ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':ap?'○ Approval tidak bisa diputuskan saat ini':'○ Tidak ada approval menunggu';
+warn.textContent=unavailable?'○ Approval nonaktif — record-only':recorded?'Keputusan tercatat — record-only':can?'⚠ Approval required — record-only':ap&&!match?'◷ Approval queue — project lain (nonaktif di thread ini)':ap?'○ Approval tidak bisa diputuskan saat ini':'○ Tidak ada approval menunggu';
 $('approvalSummary').textContent=ap?((ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' · '+(ap.branch||'')+' · SHA '+((ap.sha||'').slice(0,12))+' · diff '+(ap.diff||'-')+' · '+(ap.action||'')):'Tidak ada approval terikat repo/PR/SHA saat ini.';
-if(can&&!approvalUserToggled)setApprovalOpen(true);
-const reason=f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':ap.receipt_unavailable?'arsip keputusan tidak dapat dibaca':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan';
+if(can&&!recorded&&!approvalUserToggled)setApprovalOpen(true);
+const reason=unavailable?'arsip keputusan tidak dapat dibaca':f.source==='MISSING'?'feed belum ada (MISSING)':f.source==='INVALID'?'feed rusak (INVALID)':!fresh?'feed '+(f.state||'stale'):!ap?'tidak ada approval menunggu':'approval ini milik '+(ap.repo||'')+(ap.pr?' #'+ap.pr:'')+' @ '+(ap.sha||'').slice(0,12)+' — pilih thread itu untuk memutuskan';
 const rv=receiptView(drec,can,reason); // no saved state for new key -> receipt cleared to pending/offline
 $('decisionState').className=rv.cls;$('decisionState').textContent=rv.text;
-$('approvalMachinePath').innerHTML=ap?machinePathHtml(ap.machine_path,'Approval machine path'):'';
-$('decisionMachinePath').innerHTML=recorded?machinePathHtml(drec.machine_path,'Decision receipt machine path'):'';
+$('approvalMachinePath').innerHTML=ap?'<small class="mut">Binding approval saat ini</small>'+machinePathHtml(ap.machine_path,'Current approval machine path'):'';
+const work=drec?.machine_path?.work;
+const bindingNote=work?.state==='not_recorded'?'Binding lama tidak tercatat.':(work?.node_id??null)!==(ap?.node_id??null)?'Binding work machine berubah sejak keputusan ini dicatat.':'';
+$('decisionMachinePath').innerHTML=recorded?'<small class="mut">Identitas saat keputusan dicatat</small>'+machinePathHtml(drec.machine_path,'Decision receipt machine path')+(bindingNote?`<small class="mut">${bindingNote}</small>`:''):'';
 const jump=ap&&!match?(f.projects||[]).findIndex(x=>approvalMatches(ap,x)):-1;
 $('approvalBody').innerHTML=ap?[['Repo',ap.repo],['PR',ap.pr?'#'+ap.pr:'-'],['Branch',ap.branch],['SHA',ap.sha],['Diff',ap.diff],['Action',ap.action]]
 .map(([k,v])=>`<div class="kv"><span>${k}</span><b>${esc(v)}</b></div>`).join('')+`<small class="mut">${esc(ap.note||'')}</small>`
@@ -1793,9 +1862,9 @@ return `<div class="job ${stale?'stalejob':''}"><div class="row"><span class="pr
 :'<div class="empty"><b>Tidak ada job</b>Queue kosong menurut sumber data.</div>'}
 function renderDecisionList(){const f=feedCache,ap=approval,el=$('decisionList');if(!el)return;
 if(!f){el.innerHTML='<div class="empty"><b>Menunggu feed</b>Decision list tampil setelah feed termuat.</div>';return}
-const fresh=f.state==='FRESH',rec=approvalRecord(ap);
-const indicator=rec?.state==='done'?(rec.v==='approve'?{cls:'st passed',text:'✓ Approved'}:{cls:'st failed',text:'× Rejected'}):ap?.receipt_unavailable?{cls:'st offline',text:'○ Arsip tidak terbaca'}:{cls:'st pending',text:'◷ Pending'};
-el.innerHTML=(ap&&(fresh||rec?.state==='done'))?`<div class="card hl"><div class="row"><b>${esc(ap.repo||'')} ${ap.pr?'#'+esc(ap.pr):''}</b><span class="${indicator.cls}">${esc(indicator.text)}</span></div>
+const fresh=f.state==='FRESH',unavailable=ap?.receipt_unavailable,rec=approvalRecord(ap);
+const indicator=unavailable?{cls:'st offline',text:'○ Arsip tidak terbaca'}:rec?.state==='done'?(rec.v==='approve'?{cls:'st passed',text:'✓ Approved'}:{cls:'st failed',text:'× Rejected'}):{cls:'st pending',text:'◷ Pending'};
+el.innerHTML=(ap&&(fresh||unavailable||rec?.state==='done'))?`<div class="card hl"><div class="row"><b>${esc(ap.repo||'')} ${ap.pr?'#'+esc(ap.pr):''}</b><span class="${indicator.cls}">${esc(indicator.text)}</span></div>
 <span class="gateNote">${esc(ap.action||'')} · ${esc(ap.branch||'')} · SHA ${esc((ap.sha||'').slice(0,12))} · diff ${esc(ap.diff||'')}</span>
 <span class="gateNote"><a href="#approvalCard">Buka kartu approval (record-only) ↓</a></span></div>`
 :`<div class="empty"><b>Tidak ada decision valid menunggu</b>${ap?'Approval ada tapi feed tidak FRESH ('+esc(f.state||'?')+') — tidak ditampilkan sebagai bisa diputuskan.':'Approval nyata tampil terikat repo, PR, branch, full SHA, dan diff.'}</div>`}
@@ -2005,11 +2074,17 @@ async function decide(v){const ap=approval,k=approvalKey(ap);if(!ap||ap.receipt|
 $('approveBtn').disabled=$('rejectBtn').disabled=true;$('decisionState').className='st pending';$('decisionState').textContent='◷ Mencatat…';
 try{const r=await authFetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({decision:v,repo:ap.repo,pr:ap.pr,branch:ap.branch,sha:ap.sha,action:ap.action,additions:ap.additions,deletions:ap.deletions,node_id:ap.node_id})});
-if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();
-decisions[k]={state:'done',v:d.decision,id:d.id,machine_path:d.machine_path};
-if(approvalKey(approval)===k){renderApproval();renderDecisionList()}}
-catch(e){delete decisions[k];if(approvalKey(approval)===k){$('approveBtn').disabled=$('rejectBtn').disabled=false;
-$('decisionState').className='st failed';$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}
+if(!r.ok){const error=await r.json().catch(()=>null);
+if(error?.receipt_unavailable&&approvalKey(approval)===k)approval={...approval,receipt_unavailable:true};
+throw new Error('HTTP '+r.status)}
+const d=await r.json();delete decisions[k];
+if(approvalKey(approval)===k){
+// Use the POST receipt only until the next feed projection. A late POST
+// cannot override a store-unavailable warning or a feed receipt.
+if(!approval.receipt_unavailable&&!approval.receipt)approval={...approval,receipt:d};
+renderApproval();renderDecisionList()}}
+catch(e){delete decisions[k];if(approvalKey(approval)===k){renderApproval();renderDecisionList();
+if(!$('approveBtn').disabled){$('decisionState').className='st failed';$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}}
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();
@@ -2748,21 +2823,22 @@ class H(BaseHTTPRequestHandler):
                 if type(d.get("pr")) is not int or not (0 < d["pr"] < 10**7):
                     return self.sendb(409, '{"error":"approval mismatch (pr type)"}')
                 want, key = _decision_identity(ap)
-                if any(d.get(k) != v for k, v in want.items()):
+                if any(type(d.get(k)) is not type(v) or d[k] != v for k, v in want.items()):
                     return self.sendb(409, '{"error":"approval mismatch (stale head/diff)"}')
                 node_id = ap.get("node_id")
                 if d.get("node_id") != node_id:
                     return self.sendb(409, '{"error":"approval mismatch (work node)"}')
                 try:
                     all_ = _decision_records()
+                    prior = _find_decision(all_, key)
                 except (OSError, ValueError, RecursionError):
-                    return self.sendb(500, '{"error":"decision store unreadable; decision not recorded"}')
-                for rec in all_:
-                    if rec.get("dedupe") == key:
-                        if rec.get("decision") == d["decision"]:
-                            return self.sendb(200, json.dumps(
-                                {**_decision_receipt(rec), "deduped": True}))
-                        return self.sendb(409, '{"error":"approval already decided differently"}')
+                    return self.sendb(500, '{"error":"decision store unreadable; decision not recorded",'
+                                           '"receipt_unavailable":true}')
+                if prior is not None:
+                    if prior["decision"] == d["decision"]:
+                        return self.sendb(200, json.dumps(
+                            {**_decision_receipt(prior), "deduped": True}))
+                    return self.sendb(409, '{"error":"approval already decided differently"}')
                 rec = {"id": key[:16], "dedupe": key, "ts": int(time.time()),
                        "operator": OPERATOR_ID, "decision": d["decision"], **want,
                        "node_id": node_id, "machine_path": machine_path(node_id),
