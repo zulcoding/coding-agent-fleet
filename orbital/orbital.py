@@ -949,25 +949,35 @@ def _decision_identity(ap, *, with_pr=True):
         want["pr"] = ap["pr"]
     return want, _decision_digest(want)
 
+def _valid_recorded_role(role, *, service=False):
+    if not isinstance(role, dict) or set(role) != {"state", "node_id", "label", "machine"}:
+        return False
+    state, node_id = role["state"], role["node_id"]
+    if node_id is not None and _session_node(role) is None:
+        return False
+    if state == "registered":
+        return node_id is not None and all(_s(role[k], 80) and role[k] for k in ("label", "machine"))
+    if state == "unregistered" and (node_id is not None or service):
+        # The writer can record an unknown service ID if its configuration is invalid.
+        return role == _machine_role("unregistered", node_id)
+    return not service and role == _machine_role("unbound")
+
 def _valid_decision_path(rec):
     if "machine_path" not in rec and "node_id" not in rec:
         return True  # pre-machine-identity receipt; never infer a binding
     path = rec.get("machine_path")
-    if "node_id" not in rec or not isinstance(path, dict):
+    if ("node_id" not in rec or not isinstance(path, dict)
+            or set(path) != {"client", "service", "work"}
+            or path["client"] != {"kind": "operator-client"}):
         return False
-    # Compare the snapshot only to its own recorded binding, not the live
-    # feed or registry, which may have changed since the decision.
+    service, work = path["service"], path["work"]
+    if not _valid_recorded_role(service, service=True) or not _valid_recorded_role(work):
+        return False
+    # Both roles came from one registry snapshot. Check internal consistency,
+    # not the live registry or feed, which may have changed since recording.
     node_id = rec["node_id"]
-    if node_id is not None and _session_node(rec) is None:
-        return False
-    work = path.get("work")
-    if not isinstance(work, dict) or "node_id" not in work or work["node_id"] != node_id:
-        return False
-    if node_id is None:
-        return work == _machine_role("unbound")
-    if work.get("state") == "registered":
-        return all(_s(work.get(k), 80) and work[k] for k in ("label", "machine"))
-    return work == _machine_role("unregistered", node_id)
+    return (work["node_id"] == node_id
+            and (node_id is None or service["node_id"] != node_id or service == work))
 
 def _decision_json_object(pairs):
     obj = dict(pairs)
@@ -2046,11 +2056,13 @@ async function loadNodes(){try{const r=await authFetch('/api/nodes');if(!r.ok)th
 $('nodesState').textContent='executor '+d.executor+(d.unbound_sessions?' · '+d.unbound_sessions+' sesi unbound':'');const nh=$('nodeHealth');if(nh)nh.innerHTML=(d.nodes||[]).map(n=>{const st=n.stale?'STALE':n.sessions_stale?'sesi STALE':n.status;return '<span class="nodechip" title="'+esc(n.machine)+' · '+esc(st)+'"><i class="dot '+(n.stale||n.sessions_stale?'stale':n.status==='reachable'?'passed':n.status==='unknown'?'offline':'failed')+'"></i>'+esc(n.label)+' · '+esc(st)+'</span>'}).join('')||'<span class="nodechip">nodes: …</span>';
 $('nodeGrid').innerHTML=d.error?'<div class="empty"><b>Registry invalid</b>'+esc(d.error)+'</div>':d.nodes.map(n=>'<article class="nodecard"><h3>'+esc(n.label)+' <span class="badge">'+esc(n.status)+'</span></h3><div class="mut">'+esc(n.machine)+' · '+esc(n.endpoint_type)+' · probe '+esc(n.probe_kind)+'</div><div class="mut">context cap '+n.context_cap+(n.latency_ms!=null?' · '+n.latency_ms+' ms':'')+(n.stale?' · STALE':'')+(n.sessions_stale?' · sesi STALE':'')+'</div><div class="mut">'+(n.sessions.length?n.sessions.map(x=>esc(x.label)+' ('+esc(x.state)+')').join(', '):'tidak ada sesi terikat')+'</div></article>').join('')}
 catch(e){$('nodesState').textContent='offline';const nh=$('nodeHealth');if(nh)nh.innerHTML='<span class="nodechip"><i class="dot failed"></i>nodes OFFLINE · '+new Date().toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB</span>';$('nodeGrid').innerHTML='<div class="empty"><b>Nodes offline</b>'+esc(e.message)+'</div>'}}
-async function load(){let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
+let feedRefreshGeneration=0;
+async function load(){const generation=++feedRefreshGeneration;let s,f;loadQueue();loadMailbox();loadAcp();loadNodes();
 try{const rs=await Promise.all([authFetch('/api/status'),authFetch('/api/feed')]);
 if(rs.some(r=>!r.ok))throw new Error(rs.map(r=>r.status).join('/'));
-[s,f]=await Promise.all(rs.map(r=>r.json()));$('refreshErr').style.display='none'}
-catch(e){const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — login atau masukkan operator token / data lama mungkin stale';return}
+[s,f]=await Promise.all(rs.map(r=>r.json()));if(generation!==feedRefreshGeneration)return;
+$('refreshErr').style.display='none'}
+catch(e){if(generation!==feedRefreshGeneration)return;const b=$('refreshErr');b.style.display='';b.textContent='× Refresh gagal ('+e.message+') — login atau masukkan operator token / data lama mungkin stale';return}
 $('fresh').textContent='freshness: '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB';
 const age=f.collected_at?Math.round((Date.now()/1000-f.collected_at)/60):null,stale=f.state==='STALE'||(age!==null&&age>30);
 $('feedBadge').innerHTML='Feed: <b>'+esc(f.source)+(stale?' · STALE '+age+'m':'')+'</b>'+(s.ts?' · '+new Date(s.ts*1000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'})+' WIB':'');
@@ -2084,7 +2096,11 @@ if(approvalKey(approval)===k){
 if(!approval.receipt_unavailable&&!approval.receipt)approval={...approval,receipt:d};
 renderApproval();renderDecisionList()}}
 catch(e){delete decisions[k];if(approvalKey(approval)===k){renderApproval();renderDecisionList();
-if(!$('approveBtn').disabled){$('decisionState').className='st failed';$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}}
+if(!$('approveBtn').disabled){$('decisionState').className='st failed';$('decisionState').textContent='× Gagal mencatat ('+e.message+'), coba lagi'}}}
+finally{
+// A refresh started before settlement may have read the pre-decision store.
+++feedRefreshGeneration;
+}}
 $('approveBtn').onclick=()=>decide('approve');$('rejectBtn').onclick=()=>decide('reject');
 $('opToken').value=opTok();$('opToken').onchange=e=>{sessionStorage.setItem('orbitalOp',e.target.value);load()};
 $('refresh').onclick=load;$('filter').oninput=()=>feedCache&&renderProjects();

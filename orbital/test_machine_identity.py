@@ -196,6 +196,56 @@ class MachineIdentityTest(unittest.TestCase):
         Path(orbital.DECISIONS).write_text('[{"decision":"reject",' + json.dumps(rec)[1:] + ']')
         self.assert_store_unavailable(reject)
 
+    def test_corrupt_machine_snapshots_fail_closed_without_rewriting(self):
+        self.publish(node_id="laptop")
+        approve = dict(self.dec, node_id="laptop")
+        self.assertEqual(self.request("/api/decision", approve, self.op)[0], 200)
+        rec, = orbital._decision_records()
+        path = rec["machine_path"]
+        service, work = path["service"], path["work"]
+        cases = {
+            "same node id with different labels": dict(path, service=dict(service, node_id="laptop")),
+            "same node id with different registration": dict(path, service=orbital._machine_role("unregistered", "laptop")),
+            "invalid registered service id": dict(path, service=dict(service, node_id="Not a node")),
+            "null registered service id": dict(path, service=dict(service, node_id=None)),
+            "missing service id": dict(path, service={k: v for k, v in service.items() if k != "node_id"}),
+            "empty registered service label": dict(path, service=dict(service, label="")),
+            "unbound service": dict(path, service=orbital._machine_role("unbound")),
+            "unrecorded service in a recorded path": dict(path, service=orbital._machine_role("not_recorded")),
+            "unregistered service with identity metadata": dict(path, service=dict(service, state="unregistered")),
+            "wrong client kind": dict(path, client={"kind": "work-machine"}),
+            "unexpected client metadata": dict(path, client={**path["client"], "node_id": "oracle"}),
+            "unexpected work metadata": dict(path, work=dict(work, extra=True)),
+            "missing client": {k: v for k, v in path.items() if k != "client"},
+            "missing service": {k: v for k, v in path.items() if k != "service"},
+        }
+        for case, snapshot in cases.items():
+            with self.subTest(case=case):
+                orbital.atomic_write(orbital.DECISIONS, [dict(rec, machine_path=snapshot)])
+                self.assert_store_unavailable(approve)
+
+    def test_recorded_service_roles_accept_valid_writer_snapshots(self):
+        for index, (service_id, node_id, state) in enumerate((
+                ("laptop", "laptop", "registered"),
+                ("unknown-node", "unknown-node", "unregistered"),
+                ("invalid service id", None, "unregistered"))):
+            with self.subTest(service_id=service_id):
+                self.env["ORBITAL_SERVICE_NODE_ID"] = service_id
+                sha = str(index) * 40
+                self.publish(sha=sha, node_id=node_id)
+                approve = dict(self.dec, sha=sha, node_id=node_id)
+                status, receipt = self.request("/api/decision", approve, self.op)
+                self.assertEqual(status, 200)
+                service = receipt["machine_path"]["service"]
+                self.assertEqual(service["state"], state)
+                self.assertEqual(service["node_id"], node_id)
+                if node_id is not None:
+                    self.assertEqual(service, receipt["machine_path"]["work"])
+                self.env["ORBITAL_SERVICE_NODE_ID"] = "oracle"
+                self.assertEqual(self.current_feed()["approval"]["receipt"], receipt)
+                self.assertEqual(self.request("/api/decision", approve, self.op),
+                                 (200, {**receipt, "deduped": True}))
+
     def run_approval_ui(self, inputs, assertions):
         node = shutil.which("node")
         if not node:
@@ -210,13 +260,19 @@ const assert=require('node:assert/strict');
 const inputs=JSON.parse(process.argv[1]);
 const els=new Map();
 const $=id=>{if(id==='jumpApproval')return null;
- if(!els.has(id))els.set(id,{classList:{toggle(){}},setAttribute(){}});
+ if(!els.has(id))els.set(id,{classList:{toggle(){}},setAttribute(){},style:{}});
  return els.get(id)};
-let postCount=0,postResult;
-const authFetch=async()=>{postCount++;return postResult};
+let postCount=0,postResult,getResult;
+const authFetch=async(path,opts)=>{
+ if(opts?.method==='POST'){postCount++;return postResult}
+ return getResult(path);
+};
+// Isolate the feed and approval renderers from unrelated panels.
+const loadQueue=()=>{},loadMailbox=()=>{},loadAcp=()=>{},loadNodes=()=>{};
+const renderProjects=()=>{},renderThread=()=>{},renderGates=()=>{},meter=()=>'';
 """ + js("let approval=null", "const opTok=") + js("const esc=", "const stHtml=") + js(
             "function selProject", "function renderProjects") + js("function approvalMatches", "const qIcon=") + js(
-            "function renderDecisionList", "async function loadQueue") + js("async function decide", "$('approveBtn').onclick") + """
+            "function renderDecisionList", "async function loadQueue") + js("let feedRefreshGeneration=", "$('approveBtn').onclick") + """
 const show=feed=>{feedCache=feed;approval=feed.approval;renderApproval();renderDecisionList()};
 """ + assertions
         result = subprocess.run([node, "-e", script, json.dumps(inputs)], capture_output=True,
@@ -310,6 +366,49 @@ const show=feed=>{feedCache=feed;approval=feed.approval;renderApproval();renderD
  show({...initial,approval:{...initial.approval,receipt}});
  assert.match($('decisionState').textContent,/Approved \\(recorded\\)/);
  assert.equal($('approveBtn').disabled,true);
+})();""")
+
+    def test_delayed_refresh_cannot_erase_decision_settlement(self):
+        self.publish(node_id="laptop")
+        initial = self.current_feed()
+        approve = dict(self.dec, node_id="laptop")
+        status, receipt = self.request("/api/decision", approve, self.op)
+        self.assertEqual(status, 200)
+        verified = self.current_feed()
+        Path(orbital.DECISIONS).write_text("broken")
+        status, error = self.request("/api/decision", approve, self.op)
+        self.assertEqual(status, 500)
+        self.assertTrue(error["receipt_unavailable"])
+        self.run_approval_ui([initial, verified, receipt, error], """
+(async()=>{
+ const [initial,verified,receipt,error]=inputs;
+ const response=body=>({ok:true,json:async()=>structuredClone(body)});
+ const status=response({ts:initial.collected_at,executor:'OFF'});
+ for(const ok of [true,false]){
+  show(initial);
+  let releaseStatus;
+  const oldStatus=new Promise(resolve=>{releaseStatus=resolve});
+  getResult=path=>path==='/api/status'?oldStatus:response(initial);
+  const older=load(); // The feed is already available; status holds back its render.
+  postResult={ok,status:ok?200:500,json:async()=>ok?receipt:error};
+  await decide('approve');
+  const settled=()=>{
+   assert.match($('decisionState').textContent,ok?/Approved.*recorded/:/arsip keputusan tidak dapat dibaca/);
+   assert.match($('decisionList').innerHTML,ok?/Approved/:/Arsip tidak terbaca/);
+   assert.equal($('approveBtn').disabled,true);
+   assert.equal($('rejectBtn').disabled,true);
+  };
+  settled();
+  releaseStatus(status);
+  await older;
+  settled();
+  // Refreshes started after settlement can still reconcile with the server.
+  getResult=path=>path==='/api/status'?status:response(verified);
+  await load();
+  assert.match($('decisionState').textContent,/Approved.*recorded/);
+  assert.match($('decisionList').innerHTML,/Approved/);
+  assert.equal($('approveBtn').disabled,true);
+ }
 })();""")
 
     def test_session_permissions_and_acp_receipts_keep_separate_binding(self):
