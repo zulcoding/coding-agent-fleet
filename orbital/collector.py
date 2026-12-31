@@ -303,7 +303,10 @@ def acp_snapshot():
         return None
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", n) or n in (".", "..") for n in names):
         return None
-    from orbital import validate_acp
+    from orbital import NODE_ID_RE, validate_acp
+    node_id = os.environ.get("ORBITAL_ACP_MONITOR_NODE_ID")
+    if node_id and not NODE_ID_RE.fullmatch(node_id):
+        return None
     rows = []
     observed = []
     for name in names:
@@ -321,8 +324,19 @@ def acp_snapshot():
         if not isinstance(status, dict) or status.get("name") != name:
             return None
         rows.append({"id": name, "label": name, "adapter": status.get("agent"),
-                     "observed_at": observed[-1], "vm_status": status})
+                     "observed_at": observed[-1], "vm_status": status,
+                     "node_id": node_id or None})
     return validate_acp({"schema_version": 1, "collected_at": min(observed), "sessions": rows})
+
+def pr_work_node(head_key):
+    """Opt-in exact-head metadata. GitHub and the collector host imply no binding."""
+    from orbital import NODE_ID_RE
+    try:
+        mapping = json.loads(os.environ.get("ORBITAL_PR_WORK_NODES", "{}"))
+    except (ValueError, RecursionError):
+        return None
+    node_id = mapping.get(head_key) if isinstance(mapping, dict) else None
+    return node_id if isinstance(node_id, str) and NODE_ID_RE.fullmatch(node_id) else None
 
 
 def main():
@@ -359,6 +373,9 @@ def main():
                 approval = {"repo": repo, "pr": pr["number"], "branch": pr["headRefName"], "sha": pr["headRefOid"],
                             "additions": pr["additions"], "deletions": pr["deletions"], "action": "MERGE-GATE",
                             "note": f"PR #{pr['number']} {pr['title']} · {ci} · record-only, gate Dot ≥95 + Rizky tetap berlaku"}
+                node_id = pr_work_node(key)
+                if node_id is not None:
+                    approval["node_id"] = node_id
     if approval is None:
         approval = None  # tidak ada PR = tidak ada approval menunggu
         transcript.append("Tidak ada PR terbuka di repo terpantau saat collect terakhir.")

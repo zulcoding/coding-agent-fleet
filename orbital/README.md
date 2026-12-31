@@ -18,7 +18,8 @@ Approve push != merge != deploy.
 - Simpan rahasia di `orbital.env` mode 600 di server, tidak di repo/chat/log.
   Hapus rahasia bootstrap setelah instalasi.
 - Decision divalidasi terhadap approval server-held yang fresh (<=30m):
-  repo+branch+full SHA+action+diff harus persis; demo/stale/mismatch ditolak 409;
+  repo+PR+branch+full SHA+action+diff dan `node_id` (jika terikat) harus persis;
+  demo/stale/mismatch ditolak 409;
   dedupe per tuple; persist atomik; atribusi `ORBITAL_OPERATOR_ID`.
 
 ## Data
@@ -72,6 +73,36 @@ Approve push != merge != deploy.
   opsional; aksi beralamat node hanya diterima sesi terikat node itu
   (cross-node ditolak), sesi tanpa `node_id` tampil sebagai unbound.
 
+### Machine identity
+
+The cockpit shows three distinct roles in sessions, approvals and receipts:
+**Operator client** (phone/browser), **Console host** (Oracle / `ther12k`
+by default) and **Work machine** (e.g. Laptop / `kiranitrore` when bound to
+`laptop`). The first is a role, not a detected device. The console host is a
+registry identity, not a probe result; set `ORBITAL_SERVICE_NODE_ID` only if
+the host uses a different registry ID. A work node is never inferred from
+the host, client, PR author, or selected session.
+
+Authenticated responses include `machine_path` in `/api/acp` sessions,
+permissions and unresolved operations; ACP action/reconcile receipts; and
+`/api/feed` approvals and their record-only decision receipts. Its `client.kind`
+is `operator-client`; `service` and `work` carry `state`, `node_id`, `label`
+and `machine`. `registered` describes registry membership, not reachability
+or authorization. `unbound` means no work binding was supplied; `unregistered`
+means there is no matching registry entry. New receipts snapshot those
+identities when first recorded, including across retries or reconfiguration.
+Older receipts return `not_recorded` for identities not captured at the time.
+No URLs, IPs, probe fields, tokens or client fingerprints are included.
+
+For PR approvals, the trusted hook can supply `approval.node_id`. The
+scheduler collector accepts an optional `ORBITAL_PR_WORK_NODES` JSON object
+keyed by `owner/repo#PR@<full-sha>` with registry node IDs as values. A new
+PR head is unbound unless explicitly mapped. A record-only decision echoes the
+approval's `node_id` when present; this neither routes an action nor changes
+the existing PR/SHA/diff decision identity. Its receipt (`executed: false`)
+is returned both by `POST /api/decision` and under the matching approval in
+`GET /api/feed`.
+
 ## Collector (scheduler fallback)
 Config via env, tanpa default spesifik environment:
 ```bash
@@ -87,7 +118,9 @@ python3 collector.py
 
 Opt in on the collector with `ORBITAL_ACP_SESSION=/path/to/acp_session.py` and
 `ORBITAL_ACP_MONITOR_SESSIONS='name-one name-two'` (at most ten explicit local
-session names). The collector calls only `acp_session.py status` and passes a
+session names). `ORBITAL_ACP_MONITOR_NODE_ID` can name the registry node for
+these local sessions; otherwise they remain unbound. The collector calls
+only `acp_session.py status` and passes a
 sanitized `acp` projection to the existing authenticated `/hook`. The collector
 omits ACP if the status read fails, the session identity does not match, or
 including ACP would put the serialized request over 65,536 bytes. The last
